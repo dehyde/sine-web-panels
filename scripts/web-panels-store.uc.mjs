@@ -106,6 +106,7 @@ const PREFS = Object.freeze({
   shortcutModifier: "sine.web-panels.shortcut-modifier",
   navigationOrder: "sine.web-panels.navigation-order",
   lastUrls: "sine.web-panels.last-urls",
+  // Written by versions before 2026-11; now only ever cleared (scrubTitles).
   lastTitles: "sine.web-panels.last-titles",
   resizerColor: "sine.web-panels.resizer-color",
 });
@@ -201,9 +202,21 @@ export function normalizeWebPanelUrl(rawUrl) {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       return null;
     }
+    // Panel URLs are written to prefs.js in plain text, so userinfo
+    // (https://user:password@host/) is dropped rather than persisted.
+    url.username = "";
+    url.password = "";
     return url.href;
   } catch {
     return null;
+  }
+}
+
+export function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
   }
 }
 
@@ -327,6 +340,11 @@ function setStringPref(name, value) {
 export class WebPanelsStore {
   static prefs = PREFS;
 
+  // Page-derived panel names, for this window's session only. A tab title is
+  // page-controlled text ("Payroll Q4", an account address), so none of it is
+  // written to prefs; a name that must survive a restart is the user's Name.
+  #sessionTitles = new Map();
+
   get enabled() {
     return Services.prefs.getBoolPref(PREFS.enabled, true);
   }
@@ -403,10 +421,11 @@ export class WebPanelsStore {
   }
 
   // The URL a panel should open on: where it was last, falling back to its
-  // configured home.
+  // configured home. A remembered URL on another origin is stale — the panel
+  // was edited to a new site — and must never be reopened.
   resolveUrl(item) {
     const remembered = normalizeWebPanelUrl(this.lastUrls[item.id]);
-    return remembered ?? item.url;
+    return remembered && sameOrigin(remembered, item.url) ? remembered : item.url;
   }
 
   rememberUrl(id, rawUrl) {
@@ -422,6 +441,24 @@ export class WebPanelsStore {
     this.lastUrls = next;
   }
 
+  // Run at startup. Drops what older versions could leave behind: entries for
+  // panels that no longer exist or now point at another site, and userinfo.
+  scrubUrls(items) {
+    const homes = new Map(items.filter(item => item.type === PANEL_TYPE).map(item => [item.id, item.url]));
+    const stored = this.lastUrls;
+    const next = {};
+    for (const [id, raw] of Object.entries(stored)) {
+      const url = normalizeWebPanelUrl(raw);
+      const home = homes.get(id);
+      if (url && home && sameOrigin(url, home)) {
+        next[id] = url;
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(stored)) {
+      this.lastUrls = next;
+    }
+  }
+
   forgetUrl(id) {
     const next = this.lastUrls;
     if (!(id in next)) {
@@ -432,64 +469,26 @@ export class WebPanelsStore {
   }
 
   // Panels are titled by hostname ("mail.google.com"), which is not what anyone
-  // searches for. Remember the page's own title so the finder can match "gmail".
-  // Titles stored before rememberTitle kept only the site name.
+  // searches for, so the finder also matches the site name taken from the
+  // page title — kept in memory only. Older versions persisted it; that pref
+  // is removed at startup.
   scrubTitles() {
-    const titles = this.lastTitles;
-    let changed = false;
-    for (const [id, title] of Object.entries(titles)) {
-      const clean = prettyPanelName(title);
-      if (clean !== title) {
-        changed = true;
-        if (clean) {
-          titles[id] = clean;
-        } else {
-          delete titles[id];
-        }
-      }
-    }
-    if (changed) {
-      this.lastTitles = titles;
-    }
+    Services.prefs.clearUserPref(PREFS.lastTitles);
   }
 
-  get lastTitles() {
-    try {
-      const parsed = JSON.parse(readStringPref(PREFS.lastTitles, "{}"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
+  titleFor(id) {
+    return this.#sessionTitles.get(id) ?? null;
   }
 
-  set lastTitles(value) {
-    setStringPref(PREFS.lastTitles, JSON.stringify(value ?? {}));
-  }
-
-  // Only the site name is kept. The full tab title is personal data that
-  // would otherwise sit in prefs.js and about:config — Gmail's carries the
-  // account address ("Inbox (1,140) - someone@gmail.com - Gmail") — and the
-  // rail and finder only ever show the site name anyway.
   rememberTitle(id, title) {
     const clean = prettyPanelName(title);
-    if (!id || !clean) {
-      return;
+    if (id && clean) {
+      this.#sessionTitles.set(id, clean);
     }
-    const next = this.lastTitles;
-    if (next[id] === clean) {
-      return;
-    }
-    next[id] = clean;
-    this.lastTitles = next;
   }
 
   forgetTitle(id) {
-    const next = this.lastTitles;
-    if (!(id in next)) {
-      return;
-    }
-    delete next[id];
-    this.lastTitles = next;
+    this.#sessionTitles.delete(id);
   }
 
   get items() {
@@ -561,6 +560,11 @@ export class WebPanelsStore {
       return null;
     }
 
+    // A new site makes the remembered location and page name stale.
+    if (!sameOrigin(nextItems[index].url, url)) {
+      this.forgetUrl(id);
+      this.forgetTitle(id);
+    }
     nextItems[index] = {
       ...nextItems[index],
       title: titleFromUrl(url),

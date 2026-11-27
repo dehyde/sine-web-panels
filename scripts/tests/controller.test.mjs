@@ -653,36 +653,180 @@ test("a panel restored on its own site is left where it was", () => {
 });
 
 // --------------------------------------------------------------------------
-// Remembered titles keep only the site name: the full tab title is personal
-// data (Gmail's carries the account address) and nothing shows more than the
-// site name anyway.
+// Page titles are page-controlled text, so none is written to prefs: the
+// site name taken from one lives in memory for the session (the finder can
+// match "gmail" on mail.google.com) and is gone after a restart. Older
+// versions persisted it; that pref is removed at startup.
 // --------------------------------------------------------------------------
 
 const TITLES_PREF = "sine.web-panels.last-titles";
-const storedTitles = app => JSON.parse(app.prefs.getStringPref(TITLES_PREF, "{}"));
+const prefsAtRest = app => [...app.prefs.values.values()].map(String).join("\n");
 
-test("titles stored by older versions are reduced to the site name at startup", () => {
-  const items = [{ type: "panel", id: "panel-1", url: "https://mail.example/" }];
+test("titles stored by older versions are removed at startup, whatever they hold", () => {
+  const items = [
+    { type: "panel", id: "panel-1", url: "https://mail.example/" },
+    { type: "panel", id: "panel-2", url: "https://hr.example/" },
+    { type: "panel", id: "panel-3", url: "https://docs.example/" },
+  ];
   const app = mount({
     prefs: {
       [PREFS.items]: JSON.stringify(items),
-      [TITLES_PREF]: JSON.stringify({ "panel-1": "Inbox (1,140) - someone@gmail.com - Gmail" }),
+      [TITLES_PREF]: JSON.stringify({
+        "panel-1": "Inbox (1,140) - someone@gmail.com - Gmail",
+        "panel-2": "Payroll Q4",
+        "panel-3": "Notes - Jane Doe",
+      }),
     },
   });
 
-  assert.deepEqual(storedTitles(app), { "panel-1": "Gmail" });
+  assert.equal(app.prefs.values.has(TITLES_PREF), false);
 });
 
-test("a panel's title is remembered as its site name, never the full tab title", () => {
+test("no page title reaches prefs: delimiter-free, trailing personal data, or a site name", () => {
   const { app } = mountWithPanels(["https://mail.example/"]);
   railButton(app, "panel-1").dispatch("click");
   const tab = app.window.gBrowser.selectedTab;
 
-  tab.label = "(3) Inbox - someone@gmail.com - Gmail";
-  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  for (const label of ["Payroll Q4", "Notes - Jane Doe", "(3) Inbox - someone@gmail.com - Gmail"]) {
+    tab.label = label;
+    app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  }
 
-  assert.equal(storedTitles(app)["panel-1"], "Gmail");
-  assert.equal(JSON.stringify(storedTitles(app)).includes("@"), false, "no address at rest");
+  const atRest = prefsAtRest(app);
+  for (const fragment of ["Payroll", "Jane Doe", "someone@", "Gmail"]) {
+    assert.equal(atRest.includes(fragment), false, `"${fragment}" is not persisted`);
+  }
+  assert.equal(app.prefs.values.has(TITLES_PREF), false);
+});
+
+test("the finder matches a panel by its page's site name during the session, not after a restart", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  railButton(app, "panel-1").dispatch("click");
+  const tab = app.window.gBrowser.selectedTab;
+  tab.label = "Inbox - Gmail";
+  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  tab.label = "";
+
+  const finderPanels = target => {
+    target.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+    const input = target.document.querySelector("#sine-web-panels-finder input");
+    input.value = "gmail";
+    input.dispatch("input");
+    return target.document.querySelectorAll(".sine-web-panels-finder-panel").length > 0;
+  };
+  assert.equal(finderPanels(app), true, "found by the remembered site name");
+
+  const restarted = mount({ prefs: Object.fromEntries(app.prefs.values) });
+  assert.equal(finderPanels(restarted), false, "nothing page-derived survives the restart");
+});
+
+// --------------------------------------------------------------------------
+// Moving a panel to another site makes where it was on the old one stale:
+// neither the next open nor a restored session may go back there.
+// --------------------------------------------------------------------------
+
+const URLS_PREF = "sine.web-panels.last-urls";
+const lastUrls = app => JSON.parse(app.prefs.getStringPref(URLS_PREF, "{}"));
+
+function editPanel(app, id, url) {
+  railButton(app, id).dispatch("contextmenu");
+  [...app.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Edit Web Panel")
+    .dispatch("click");
+  const editor = app.document.getElementById("sine-web-panels-editor");
+  editor.querySelector("#sine-web-panels-url-input").value = url;
+  editor.querySelector("#sine-web-panels-editor-content").dispatch("submit");
+}
+
+test("editing a panel to another site forgets where it was on the old one, and its page name", () => {
+  const { app } = mountWithPanels(["https://old.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  railButton(app, "panel-1").dispatch("click");
+  const oldTab = app.window.gBrowser.selectedTab;
+  oldTab.label = "Inbox - Gmail";
+  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: oldTab });
+
+  editPanel(app, "panel-1", "https://new.example/");
+
+  assert.equal(lastUrls(app)["panel-1"], undefined);
+  app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  const input = app.document.querySelector("#sine-web-panels-finder input");
+  input.value = "gmail";
+  input.dispatch("input");
+  assert.equal(app.document.querySelectorAll(".sine-web-panels-finder-panel").length, 0, "the old site's name is gone");
+  app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  railButton(app, "panel-1").dispatch("click");
+  assert.equal(app.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec, "https://new.example/");
+});
+
+test("editing a panel within its own site keeps where it was", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://mail.example/thread/7" }));
+
+  editPanel(app, "panel-1", "https://mail.example/u/1/");
+
+  assert.equal(lastUrls(app)["panel-1"], "https://mail.example/thread/7");
+});
+
+test("a stale other-site location left by an older version is dropped at startup and never restored", () => {
+  const items = [{ type: "panel", id: "panel-1", url: "https://new.example/" }];
+  const app = mount({
+    prefs: {
+      [PREFS.items]: JSON.stringify(items),
+      [URLS_PREF]: JSON.stringify({ "panel-1": "https://old.example/thread/7", "panel-gone": "https://gone.example/" }),
+    },
+  });
+  assert.deepEqual(lastUrls(app), {}, "neither the other-site entry nor the deleted panel's survives");
+
+  // The same state arriving after startup (another window wrote it) still never wins.
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  const tab = app.addTab({ url: "https://old.example/thread/7" });
+  app.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  app.notify("sessionstore-windows-restored");
+
+  assert.deepEqual(loads, ["https://new.example/"]);
+});
+
+test("edit, restart, restore: the panel comes back on its new site", () => {
+  const { app } = mountWithPanels(["https://old.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  editPanel(app, "panel-1", "https://new.example/");
+
+  const restarted = mount({ prefs: Object.fromEntries(app.prefs.values) });
+  const tab = restarted.addTab({ url: "https://old.example/thread/7" });
+  restarted.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  restarted.notify("sessionstore-windows-restored");
+
+  assert.deepEqual(loads, ["https://new.example/"]);
+});
+
+// --------------------------------------------------------------------------
+// Panel URLs are stored in plain text, so userinfo never reaches prefs.
+// --------------------------------------------------------------------------
+
+test("a URL with a user and password is saved without them", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+
+  editPanel(app, "panel-1", "https://user:hunter2@mail.example/inbox");
+
+  assert.equal(items(app)[0].url, "https://mail.example/inbox");
+  assert.equal(prefsAtRest(app).includes("hunter2"), false);
+});
+
+test("userinfo stored by older versions is removed at startup", () => {
+  const app = mount({
+    prefs: {
+      [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://user:hunter2@mail.example/" }]),
+      [URLS_PREF]: JSON.stringify({ "panel-1": "https://user:hunter2@mail.example/thread/7" }),
+    },
+  });
+
+  assert.equal(prefsAtRest(app).includes("hunter2"), false);
+  assert.equal(lastUrls(app)["panel-1"], "https://mail.example/thread/7");
 });
 
 test("disabling and re-enabling the mod brings the tabs progress listener back, once", () => {

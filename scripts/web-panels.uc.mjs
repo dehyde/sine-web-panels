@@ -8,6 +8,7 @@ import {
   clampWebPanelWidth,
   loadPrincipalFor,
   prettyPanelName,
+  sameOrigin,
   normalizeWebPanelUrl,
   normalizeResizerColor,
   webPanelSideForSidebar,
@@ -178,14 +179,6 @@ function searchService() {
   }
 }
 
-function sameOrigin(a, b) {
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
 function fallbackFaviconUrl(panelUrl) {
   try {
     return new URL("/favicon.ico", panelUrl).href;
@@ -272,6 +265,7 @@ export class SineWebPanels {
   init() {
     this.destroyExistingRoot();
     this.#items = this.#store.loadItems({ persistNormalized: true });
+    this.#store.scrubUrls(this.#items);
     this.#store.scrubTitles();
     this.#mount();
     this.#runtime = new WebPanelsRuntime(this.window);
@@ -1544,7 +1538,6 @@ export class SineWebPanels {
 
     const groups = [];
 
-    const titles = this.#store.lastTitles;
     const panels = this.#items
       .filter(isPanel)
       .filter(item =>
@@ -1553,7 +1546,7 @@ export class SineWebPanels {
           item.name,
           item.title,
           item.url,
-          titles[item.id],
+          this.#store.titleFor(item.id),
           this.#runtime?.get(item.id)?.tab?.label
         )
       )
@@ -1630,13 +1623,13 @@ export class SineWebPanels {
   }
 
   // Precedence: a name the user typed, then one derived from the page title
-  // (remembered across restarts), then the hostname we started with.
+  // (this session only), then the hostname we started with.
   #panelName(item) {
     if (item.name) {
       return item.name;
     }
     const live = this.#runtime?.get(item.id)?.tab?.label;
-    const remembered = this.#store.lastTitles[item.id];
+    const remembered = this.#store.titleFor(item.id);
     return prettyPanelName(live || remembered) || item.title || item.url;
   }
 
