@@ -54,7 +54,7 @@ Measured on Zen 1.22.3b with a Gmail panel: the panel's browser was `remoteType 
 - Elements the mod builds get their attributes through one helper, `setElementAttributes`, which refuses any `on…` name outright and has its own test. Elsewhere the code calls `setAttribute` directly, always with a literal name written in the source (`aria-label`, `active`, `unread-count`, …); no attribute name ever comes from a page, a pref or a message.
 - Menu items and buttons use `addEventListener`.
 
-**Nothing is loaded with the system principal.** Every page load for which the mod supplies the URL uses the destination site's own content principal, built by `loadPrincipalFor(url)`:
+**No page is loaded with the system principal.** Every page load for which the mod supplies the URL uses the destination site's own content principal, built by `loadPrincipalFor(url)`:
 - panel creation;
 - Home;
 - the Split View pin;
@@ -62,7 +62,9 @@ Measured on Zen 1.22.3b with a Gmail panel: the panel's browser was `remoteType 
 - returning a restored panel to its site;
 - the finder's search.
 
-`loadPrincipalFor` returns nothing for anything but `http:`/`https:`, so `javascript:`, `data:`, `file:`, `about:`, `chrome:`, `view-source:`, `blob:` and `moz-extension:` URLs cannot be loaded at all. The loads use `addTab` and `openWebLinkIn`, never their `Trusted` twins.
+`loadPrincipalFor` returns nothing for anything but `http:`/`https:`, so `javascript:`, `data:`, `file:`, `about:`, `chrome:`, `view-source:`, `blob:` and `moz-extension:` URLs cannot be loaded at all. The loads go through `addTab`, `openWebLinkIn` (never their `Trusted` twins) and, for Home and the restore check, the panel browser's `loadURI`, always with that principal.
+
+One request is not a page load and does use the chrome document's principal: when Zen has no icon for a panel, the rail shows an `<img>` pointing at `/favicon.ico` on the panel's configured host (see "Favicons" below).
 
 Back, Forward and Reload are not on that list on purpose: they call the panel browser's own `goBack`, `goForward` and `reload`, which replay the page's session history with the principals Firefox recorded for it, exactly as in an ordinary tab. The mod supplies no URL and no principal for them.
 
@@ -70,8 +72,8 @@ Earlier versions used the system principal. In our measurement, Zen 1.23b alread
 
 **URLs.**
 - Panel URLs are normalised and allow-listed to http(s) before they are stored or loaded. Userinfo (`https://user:password@host/`) is removed first, so it never reaches prefs; startup rewrites any that an older version stored.
-- In the finder, text that parses as an http(s) URL (`https://` is assumed when no scheme is typed) opens as that URL, in a new tab with the destination's own principal. Anything else is a search: the default search engine builds the URL, and the result is loaded only if it is http(s).
-- A panel only remembers a page as "where it was" if it is on the panel's own origin. Editing a panel to another site forgets it, and a remembered URL on another origin is never reopened. A panel restored from the session on another site's page (an auth provider, a followed link) is sent back to its own site once, on its first real page load.
+- In the finder, text that parses as an http(s) URL (`https://` is assumed when no scheme is typed) opens as that URL, without any userinfo, in a new tab with the destination's own principal. Anything else is a search: the default search engine builds the URL, and the result is loaded only if it is http(s).
+- A panel only remembers a page as "where it was" if it is on the origin of the panel's current URL in prefs, so a window still showing the old site cannot write it back. Editing a panel to another site forgets it, and a remembered URL on another origin is never reopened. A panel restored from the session on another site's page (an auth provider, a followed link) is sent back to its own site once, on its first real page load.
 
 **Permission prompts, fullscreen and the URL bar use Firefox's own UI.** While a panel is open, its tab is `gBrowser.selectedTab`. That means:
 - Camera, microphone, location and notification prompts from the panel appear in the URL bar, attributed to the panel's site.
@@ -82,7 +84,7 @@ The mod does not reimplement any of this.
 
 **The Escape frame script.** To let a page close its own preview with Escape before Escape closes the panel, the mod loads one small frame script (`scripts/web-panels-escape-frame.js`) into panel browsers only, never into ordinary tabs.
 - It runs privileged in the panel's content process and reads the page only through Xray wrappers: one hit test at the viewport centre, and whether `[role=dialog]` / `aria-modal` / `<dialog open>` elements are visible.
-- It sends four booleans and counts.
+- It sends two booleans and two counts.
 - Chrome reads one of them, `consumed === true`, and only to decide whether to close the panel, and only while an Escape that chrome itself saw is pending for the open panel's browser.
 - A page cannot call into it or forge its message.
 - If the script is missing or fails, chrome closes the panel after 400 ms as it always did.
@@ -91,7 +93,7 @@ It is a frame script and not a `JSWindowActor` because, measured on Zen 1.22.3b,
 
 **What is stored.** All state is stored in `sine.web-panels.*` prefs:
 - the panel list (http(s) URLs and names you chose);
-- width, shortcut modifier, navigation order, resizer colour (validated before it becomes CSS), and the collapsed flag;
+- the enabled and collapsed flags, width, shortcut modifier, navigation order, and resizer colour (validated before it becomes CSS);
 - per panel, the last same-origin URL.
 
 The mod stores no cookies, no form data, no page titles, and no credentials in URLs (userinfo is removed, see above). A remembered URL can still carry whatever the site itself puts in its path or query, see "Last-visited URLs" below. The site name the finder matches ("Gmail" for `mail.google.com`) is taken from the tab title and kept in memory for the session only; a name that should survive a restart is the one you type in Edit. Firefox's own session store keeps every tab's title, panels included, as it does for any tab.
