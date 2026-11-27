@@ -804,6 +804,38 @@ test("edit, restart, restore: the panel comes back on its new site", () => {
   assert.deepEqual(loads, ["https://new.example/"]);
 });
 
+test("setting the current page of another site as home forgets the old site's location", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://mail.example/thread/7" }));
+  railButton(app, "panel-1").dispatch("click");
+  const browser = app.window.gBrowser.selectedTab.linkedBrowser;
+  browser.currentURI.spec = "https://workspace.example/u/2/";
+
+  railButton(app, "panel-1").dispatch("contextmenu");
+  [...app.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Set current page as home")
+    .dispatch("click");
+
+  assert.equal(items(app)[0].url, "https://workspace.example/u/2/");
+  assert.equal(lastUrls(app)["panel-1"], undefined);
+});
+
+test("another window still on the old site cannot write it back after a cross-origin edit", () => {
+  const { app: a } = mountWithPanels(["https://old.example/"]);
+  const { app: b } = mountWithPanels(["https://old.example/"]);
+  globalThis.Services.prefs = a.prefs; // real windows share one pref branch
+  railButton(b, "panel-1").dispatch("click");
+  const bBrowser = b.window.gBrowser.selectedTab.linkedBrowser;
+
+  editPanel(a, "panel-1", "https://new.example/");
+  assert.equal(lastUrls(a)["panel-1"], undefined);
+
+  bBrowser.currentURI.spec = "https://old.example/secret/thread/9";
+  progress(b, bBrowser).commit();
+
+  assert.equal(lastUrls(a)["panel-1"], undefined, "window B's stale copy of the panel list does not decide");
+});
+
 // --------------------------------------------------------------------------
 // Panel URLs are stored in plain text, so userinfo never reaches prefs.
 // --------------------------------------------------------------------------
