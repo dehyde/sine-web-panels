@@ -1305,7 +1305,9 @@ export class SineWebPanels {
     if (!spec || !normalizeWebPanelUrl(spec)) {
       return;
     }
-    this.#store.updatePanel(item.id, spec, item.name ?? null);
+    // null keeps the name in prefs: this window's copy of the item can be
+    // older than a rename made in another window.
+    this.#store.updatePanel(item.id, spec, null);
     this.#store.forgetUrl(item.id);
     this.#render();
   }

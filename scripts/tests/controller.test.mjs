@@ -820,12 +820,38 @@ test("setting the current page of another site as home forgets the old site's lo
   assert.equal(lastUrls(app)["panel-1"], undefined);
 });
 
+test("Set current page as home keeps a name given in another window", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/"]);
+  const { app: b } = mountWithPanels(["https://mail.example/"]);
+  globalThis.Services.prefs = a.prefs;
+  railButton(b, "panel-1").dispatch("click");
+  b.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec = "https://mail.example/u/1/";
+
+  railButton(a, "panel-1").dispatch("contextmenu");
+  [...a.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Edit Web Panel")
+    .dispatch("click");
+  a.document.getElementById("sine-web-panels-name-input").value = "Work mail";
+  a.document.getElementById("sine-web-panels-editor-content").dispatch("submit");
+
+  railButton(b, "panel-1").dispatch("contextmenu");
+  [...b.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Set current page as home")
+    .dispatch("click");
+
+  assert.equal(items(a)[0].url, "https://mail.example/u/1/");
+  assert.equal(items(a)[0].name, "Work mail");
+});
+
 test("another window still on the old site cannot write it back after a cross-origin edit", () => {
   const { app: a } = mountWithPanels(["https://old.example/"]);
   const { app: b } = mountWithPanels(["https://old.example/"]);
   globalThis.Services.prefs = a.prefs; // real windows share one pref branch
   railButton(b, "panel-1").dispatch("click");
   const bBrowser = b.window.gBrowser.selectedTab.linkedBrowser;
+  bBrowser.currentURI.spec = "https://old.example/inbox";
+  progress(b, bBrowser).commit();
+  assert.equal(lastUrls(a)["panel-1"], "https://old.example/inbox", "before the edit, B's location is remembered");
 
   editPanel(a, "panel-1", "https://new.example/");
   assert.equal(lastUrls(a)["panel-1"], undefined);
