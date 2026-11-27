@@ -436,12 +436,14 @@ export class WebPanelsStore {
     if (!url || !id) {
       return;
     }
-    const home = this.items.find(item => item.id === id && item.type === PANEL_TYPE)?.url;
-    if (!home || !sameOrigin(url, home)) {
-      return;
-    }
+    // Unchanged first: this runs on every location change, iframes included,
+    // and an entry that is already there was checked when it was written.
     const next = this.lastUrls;
     if (next[id] === url) {
+      return;
+    }
+    const home = this.items.find(item => item.id === id && item.type === PANEL_TYPE)?.url;
+    if (!home || !sameOrigin(url, home)) {
       return;
     }
     next[id] = url;
