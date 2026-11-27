@@ -653,36 +653,180 @@ test("a panel restored on its own site is left where it was", () => {
 });
 
 // --------------------------------------------------------------------------
-// Remembered titles keep only the site name: the full tab title is personal
-// data (Gmail's carries the account address) and nothing shows more than the
-// site name anyway.
+// Page titles are page-controlled text, so none is written to prefs: the
+// site name taken from one lives in memory for the session (the finder can
+// match "gmail" on mail.google.com) and is gone after a restart. Older
+// versions persisted it; that pref is removed at startup.
 // --------------------------------------------------------------------------
 
 const TITLES_PREF = "sine.web-panels.last-titles";
-const storedTitles = app => JSON.parse(app.prefs.getStringPref(TITLES_PREF, "{}"));
+const prefsAtRest = app => [...app.prefs.values.values()].map(String).join("\n");
 
-test("titles stored by older versions are reduced to the site name at startup", () => {
-  const items = [{ type: "panel", id: "panel-1", url: "https://mail.example/" }];
+test("titles stored by older versions are removed at startup, whatever they hold", () => {
+  const items = [
+    { type: "panel", id: "panel-1", url: "https://mail.example/" },
+    { type: "panel", id: "panel-2", url: "https://hr.example/" },
+    { type: "panel", id: "panel-3", url: "https://docs.example/" },
+  ];
   const app = mount({
     prefs: {
       [PREFS.items]: JSON.stringify(items),
-      [TITLES_PREF]: JSON.stringify({ "panel-1": "Inbox (1,140) - someone@gmail.com - Gmail" }),
+      [TITLES_PREF]: JSON.stringify({
+        "panel-1": "Inbox (1,140) - someone@gmail.com - Gmail",
+        "panel-2": "Payroll Q4",
+        "panel-3": "Notes - Jane Doe",
+      }),
     },
   });
 
-  assert.deepEqual(storedTitles(app), { "panel-1": "Gmail" });
+  assert.equal(app.prefs.values.has(TITLES_PREF), false);
 });
 
-test("a panel's title is remembered as its site name, never the full tab title", () => {
+test("no page title reaches prefs: delimiter-free, trailing personal data, or a site name", () => {
   const { app } = mountWithPanels(["https://mail.example/"]);
   railButton(app, "panel-1").dispatch("click");
   const tab = app.window.gBrowser.selectedTab;
 
-  tab.label = "(3) Inbox - someone@gmail.com - Gmail";
-  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  for (const label of ["Payroll Q4", "Notes - Jane Doe", "(3) Inbox - someone@gmail.com - Gmail"]) {
+    tab.label = label;
+    app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  }
 
-  assert.equal(storedTitles(app)["panel-1"], "Gmail");
-  assert.equal(JSON.stringify(storedTitles(app)).includes("@"), false, "no address at rest");
+  const atRest = prefsAtRest(app);
+  for (const fragment of ["Payroll", "Jane Doe", "someone@", "Gmail"]) {
+    assert.equal(atRest.includes(fragment), false, `"${fragment}" is not persisted`);
+  }
+  assert.equal(app.prefs.values.has(TITLES_PREF), false);
+});
+
+test("the finder matches a panel by its page's site name during the session, not after a restart", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  railButton(app, "panel-1").dispatch("click");
+  const tab = app.window.gBrowser.selectedTab;
+  tab.label = "Inbox - Gmail";
+  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+  tab.label = "";
+
+  const finderPanels = target => {
+    target.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+    const input = target.document.querySelector("#sine-web-panels-finder input");
+    input.value = "gmail";
+    input.dispatch("input");
+    return target.document.querySelectorAll(".sine-web-panels-finder-panel").length > 0;
+  };
+  assert.equal(finderPanels(app), true, "found by the remembered site name");
+
+  const restarted = mount({ prefs: Object.fromEntries(app.prefs.values) });
+  assert.equal(finderPanels(restarted), false, "nothing page-derived survives the restart");
+});
+
+// --------------------------------------------------------------------------
+// Moving a panel to another site makes where it was on the old one stale:
+// neither the next open nor a restored session may go back there.
+// --------------------------------------------------------------------------
+
+const URLS_PREF = "sine.web-panels.last-urls";
+const lastUrls = app => JSON.parse(app.prefs.getStringPref(URLS_PREF, "{}"));
+
+function editPanel(app, id, url) {
+  railButton(app, id).dispatch("contextmenu");
+  [...app.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Edit Web Panel")
+    .dispatch("click");
+  const editor = app.document.getElementById("sine-web-panels-editor");
+  editor.querySelector("#sine-web-panels-url-input").value = url;
+  editor.querySelector("#sine-web-panels-editor-content").dispatch("submit");
+}
+
+test("editing a panel to another site forgets where it was on the old one, and its page name", () => {
+  const { app } = mountWithPanels(["https://old.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  railButton(app, "panel-1").dispatch("click");
+  const oldTab = app.window.gBrowser.selectedTab;
+  oldTab.label = "Inbox - Gmail";
+  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: oldTab });
+
+  editPanel(app, "panel-1", "https://new.example/");
+
+  assert.equal(lastUrls(app)["panel-1"], undefined);
+  app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  const input = app.document.querySelector("#sine-web-panels-finder input");
+  input.value = "gmail";
+  input.dispatch("input");
+  assert.equal(app.document.querySelectorAll(".sine-web-panels-finder-panel").length, 0, "the old site's name is gone");
+  app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  railButton(app, "panel-1").dispatch("click");
+  assert.equal(app.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec, "https://new.example/");
+});
+
+test("editing a panel within its own site keeps where it was", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://mail.example/thread/7" }));
+
+  editPanel(app, "panel-1", "https://mail.example/u/1/");
+
+  assert.equal(lastUrls(app)["panel-1"], "https://mail.example/thread/7");
+});
+
+test("a stale other-site location left by an older version is dropped at startup and never restored", () => {
+  const items = [{ type: "panel", id: "panel-1", url: "https://new.example/" }];
+  const app = mount({
+    prefs: {
+      [PREFS.items]: JSON.stringify(items),
+      [URLS_PREF]: JSON.stringify({ "panel-1": "https://old.example/thread/7", "panel-gone": "https://gone.example/" }),
+    },
+  });
+  assert.deepEqual(lastUrls(app), {}, "neither the other-site entry nor the deleted panel's survives");
+
+  // The same state arriving after startup (another window wrote it) still never wins.
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  const tab = app.addTab({ url: "https://old.example/thread/7" });
+  app.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  app.notify("sessionstore-windows-restored");
+
+  assert.deepEqual(loads, ["https://new.example/"]);
+});
+
+test("edit, restart, restore: the panel comes back on its new site", () => {
+  const { app } = mountWithPanels(["https://old.example/"]);
+  app.prefs.setStringPref(URLS_PREF, JSON.stringify({ "panel-1": "https://old.example/thread/7" }));
+  editPanel(app, "panel-1", "https://new.example/");
+
+  const restarted = mount({ prefs: Object.fromEntries(app.prefs.values) });
+  const tab = restarted.addTab({ url: "https://old.example/thread/7" });
+  restarted.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  restarted.notify("sessionstore-windows-restored");
+
+  assert.deepEqual(loads, ["https://new.example/"]);
+});
+
+// --------------------------------------------------------------------------
+// Panel URLs are stored in plain text, so userinfo never reaches prefs.
+// --------------------------------------------------------------------------
+
+test("a URL with a user and password is saved without them", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+
+  editPanel(app, "panel-1", "https://user:hunter2@mail.example/inbox");
+
+  assert.equal(items(app)[0].url, "https://mail.example/inbox");
+  assert.equal(prefsAtRest(app).includes("hunter2"), false);
+});
+
+test("userinfo stored by older versions is removed at startup", () => {
+  const app = mount({
+    prefs: {
+      [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://user:hunter2@mail.example/" }]),
+      [URLS_PREF]: JSON.stringify({ "panel-1": "https://user:hunter2@mail.example/thread/7" }),
+    },
+  });
+
+  assert.equal(prefsAtRest(app).includes("hunter2"), false);
+  assert.equal(lastUrls(app)["panel-1"], "https://mail.example/thread/7");
 });
 
 test("disabling and re-enabling the mod brings the tabs progress listener back, once", () => {
@@ -727,6 +871,21 @@ test("on builds without Services.search the finder finds the engine through its 
     globalThis.Services.search = previousSearch;
     globalThis.ChromeUtils = previousChromeUtils;
   }
+});
+
+test("pin is not offered over Zen's empty New Tab, which Zen will not split", () => {
+  const { app, ordinary } = mountWithPanels(["https://mail.example/"]);
+  const split = installSplitView(app);
+  ordinary.setAttribute("zen-empty-tab", "");
+
+  railButton(app, "panel-1").dispatch("click");
+  const pin = navOf(app).querySelector(".sine-web-panels-nav-pin");
+
+  assert.equal(pin.hidden, true, "a button that cannot work is not shown");
+  const tabs = app.window.gBrowser.tabs.length;
+  pin.dispatch("click");
+  assert.equal(split.calls.length, 0);
+  assert.equal(app.window.gBrowser.tabs.length, tabs, "no stray tab is created");
 });
 
 test("pin appends to the right of an existing split group until its fourth pane", () => {
@@ -829,6 +988,135 @@ test("the Backquote shortcut advances panels across keyboard layouts, skips sepa
     key: "§",
   }));
   assert.equal(app.root().getAttribute("active"), "panel-1", "the last panel wraps to the first");
+});
+
+// --------------------------------------------------------------------------
+// Windows turns Ctrl+Alt into AltGr on layouts that have AltGr. These are the
+// events a Keychron macro sending left Ctrl + left Alt produced on Windows 11
+// with US-International (2026-10-05): the modifier keydowns say ControlLeft /
+// AltLeft, the digit says ctrlKey=false, altKey=false, AltGraph=true.
+// --------------------------------------------------------------------------
+
+const altGraph = name => name === "AltGraph";
+
+function threePanels() {
+  const app = mount({
+    prefs: {
+      [PREFS.items]: JSON.stringify([
+        { type: "panel", id: "panel-1", url: "https://mail.example/" },
+        { type: "separator", id: "separator-1" },
+        { type: "panel", id: "panel-2", url: "https://chat.example/" },
+        { type: "panel", id: "panel-3", url: "https://plane.example/" },
+      ]),
+    },
+  });
+  app.addTab({ url: "https://news.example/", select: true });
+  const active = () => app.root().getAttribute("active");
+  const press = (code, modifiers) => app.document.dispatch("keydown", keydown(code, modifiers));
+  const release = code => app.document.dispatch("keyup", keydown(code));
+  const holdLeftCtrlAlt = () => {
+    press("ControlLeft", { key: "Control", ctrlKey: true });
+    press("AltLeft", { key: "Alt", ctrlKey: true, altKey: true });
+  };
+  const altGrKey = (code, key) => {
+    let prevented = false;
+    app.document.dispatch("keydown", keydown(code, {
+      key,
+      getModifierState: altGraph,
+      preventDefault: () => (prevented = true),
+    }));
+    return prevented;
+  };
+  return { app, active, press, release, holdLeftCtrlAlt, altGrKey };
+}
+
+test("left Ctrl+Alt reported as AltGr still toggles panel N", () => {
+  const { app, active, holdLeftCtrlAlt, altGrKey } = threePanels();
+
+  holdLeftCtrlAlt();
+  assert.equal(altGrKey("Digit1", "¡"), true, "the key is taken, not typed");
+  assert.equal(active(), "panel-1");
+  altGrKey("Digit1", "¡");
+  assert.equal(app.root().getAttribute("open"), null, "the same shortcut closes it again");
+});
+
+test("the real AltGr key keeps typing: no panel, no stolen character", () => {
+  const { active, press, altGrKey } = threePanels();
+
+  // Windows sends a fake left Ctrl with the right Alt for AltGr.
+  press("ControlLeft", { key: "Control", ctrlKey: true });
+  press("AltRight", { key: "AltGraph", getModifierState: altGraph });
+  assert.equal(altGrKey("KeyQ", "ä"), false, "ä must reach the page");
+  assert.equal(altGrKey("Digit1", "¡"), false);
+  assert.equal(active(), null);
+});
+
+test("released modifiers do not linger", () => {
+  const { active, release, holdLeftCtrlAlt, altGrKey } = threePanels();
+
+  holdLeftCtrlAlt();
+  release("ControlLeft");
+  release("AltLeft");
+  altGrKey("Digit1", "¡");
+  assert.equal(active(), null, "keyup forgets them");
+});
+
+test("Ctrl+Alt held through several shortcuts keeps working across focus churn", () => {
+  const { app, active, holdLeftCtrlAlt, altGrKey } = threePanels();
+
+  holdLeftCtrlAlt();
+  altGrKey("Digit1", "¡");
+  assert.equal(active(), "panel-1");
+  // Measured: toggling a panel fires a window blur+focus pair mid-chord.
+  app.document.dispatch("blur", {});
+  app.document.dispatch("focus", {});
+  altGrKey("Digit2", "²");
+  assert.equal(active(), "panel-2", "the second key of the held chord still counts");
+  altGrKey("KeyW", "å");
+  assert.equal(active(), "panel-3");
+});
+
+test("a stale left Alt (keyup lost to another window) never turns AltGr typing into a shortcut", () => {
+  const { active, press, holdLeftCtrlAlt, altGrKey } = threePanels();
+
+  holdLeftCtrlAlt(); // released elsewhere: no keyup ever arrives
+  press("AltRight", { key: "AltGraph", getModifierState: altGraph });
+  assert.equal(altGrKey("KeyQ", "ä"), false, "ä is typed");
+  assert.equal(active(), null);
+});
+
+test("Ctrl+Alt+W steps to the next panel and Ctrl+Alt+Q to the previous, wrapping, separators skipped", () => {
+  const { active, press } = threePanels();
+  const ctrlAlt = { ctrlKey: true, altKey: true };
+
+  press("KeyW", ctrlAlt);
+  assert.equal(active(), "panel-1", "none open: next starts at the first");
+  press("KeyW", ctrlAlt);
+  assert.equal(active(), "panel-2", "the separator is skipped");
+  press("KeyW", ctrlAlt);
+  press("KeyW", ctrlAlt);
+  assert.equal(active(), "panel-1", "the last wraps to the first");
+  press("KeyQ", ctrlAlt);
+  assert.equal(active(), "panel-3", "previous wraps from the first to the last");
+  press("KeyQ", ctrlAlt);
+  assert.equal(active(), "panel-2");
+});
+
+test("Ctrl+Alt+Q with no panel open starts at the last one", () => {
+  const { active, press } = threePanels();
+
+  press("KeyQ", { ctrlKey: true, altKey: true });
+  assert.equal(active(), "panel-3");
+});
+
+test("Q and W through AltGr from left Ctrl+Alt cycle too", () => {
+  const { active, holdLeftCtrlAlt, altGrKey } = threePanels();
+
+  holdLeftCtrlAlt();
+  altGrKey("KeyW", "å");
+  assert.equal(active(), "panel-1");
+  altGrKey("KeyQ", "ä");
+  assert.equal(active(), "panel-3");
 });
 
 test("home reloads the panel's configured URL and forgets where it drifted to", () => {
