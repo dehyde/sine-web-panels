@@ -428,9 +428,16 @@ export class WebPanelsStore {
     return remembered && sameOrigin(remembered, item.url) ? remembered : item.url;
   }
 
+  // Checked against the panel list in prefs, not the caller's copy: another
+  // window may have moved the panel to a new site since this one last
+  // rendered, and its tab can still be navigating on the old one.
   rememberUrl(id, rawUrl) {
     const url = normalizeWebPanelUrl(rawUrl);
     if (!url || !id) {
+      return;
+    }
+    const home = this.items.find(item => item.id === id && item.type === PANEL_TYPE)?.url;
+    if (!home || !sameOrigin(url, home)) {
       return;
     }
     const next = this.lastUrls;
