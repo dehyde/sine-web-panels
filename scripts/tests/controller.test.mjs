@@ -821,8 +821,11 @@ test("setting the current page of another site as home forgets the old site's lo
 });
 
 test("Set current page as home keeps a name given in another window", () => {
-  const { app: a } = mountWithPanels(["https://mail.example/"]);
-  const { app: b } = mountWithPanels(["https://mail.example/"]);
+  const named = { prefs: { [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://mail.example/", name: "Mail" }]) } };
+  const a = mount(named);
+  a.addTab({ url: "https://plane.example/", select: true });
+  const b = mount(named);
+  b.addTab({ url: "https://plane.example/", select: true });
   globalThis.Services.prefs = a.prefs;
   railButton(b, "panel-1").dispatch("click");
   b.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec = "https://mail.example/u/1/";
