@@ -51,10 +51,10 @@ Measured on Zen 1.22.3b with a Gmail panel: the panel's browser was `remoteType 
 **No data becomes script in chrome.**
 - The chrome-side code contains no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, `new Function`, `createContextualFragment`, `DOMParser`, `loadSubScript`, inline `on…` attributes or `oncommand`.
 - All UI is built with `createElement`, `setAttribute` and `textContent`. Page-derived strings (titles, URLs) only ever go into `textContent` or attribute values.
-- Every attribute goes through one helper, `setElementAttributes`, which refuses any `on…` name outright. Callers pass literal names today; the guard keeps it that way and has its own test.
+- Elements the mod builds get their attributes through one helper, `setElementAttributes`, which refuses any `on…` name outright and has its own test. Elsewhere the code calls `setAttribute` directly, always with a literal name written in the source (`aria-label`, `active`, `unread-count`, …); no attribute name ever comes from a page, a pref or a message.
 - Menu items and buttons use `addEventListener`.
 
-**Nothing is loaded with the system principal.** Every page load the mod starts uses the destination site's own content principal, built by `loadPrincipalFor(url)`:
+**Nothing is loaded with the system principal.** Every page load for which the mod supplies the URL uses the destination site's own content principal, built by `loadPrincipalFor(url)`:
 - panel creation;
 - Home;
 - the Split View pin;
@@ -64,12 +64,14 @@ Measured on Zen 1.22.3b with a Gmail panel: the panel's browser was `remoteType 
 
 `loadPrincipalFor` returns nothing for anything but `http:`/`https:`, so `javascript:`, `data:`, `file:`, `about:`, `chrome:`, `view-source:`, `blob:` and `moz-extension:` URLs cannot be loaded at all. The loads use `addTab` and `openWebLinkIn`, never their `Trusted` twins.
 
+Back, Forward and Reload are not on that list on purpose: they call the panel browser's own `goBack`, `goForward` and `reload`, which replay the page's session history with the principals Firefox recorded for it, exactly as in an ordinary tab. The mod supplies no URL and no principal for them.
+
 Earlier versions used the system principal. In our measurement, Zen 1.23b already refused an HTTP redirect from a panel's site to `file:`, `about:`, `chrome:`, `view-source:` or `data:` with either principal, so this was not an exploitable hole there. The change is least privilege: it does not rely on those other checks staying in place.
 
 **URLs.**
-- Panel URLs are normalised and allow-listed to http(s) before they are stored or loaded.
-- The finder builds search URLs with the default search engine; typed text is never loaded as a URL.
-- A panel only remembers a page as "where it was" if it is on the panel's own origin. A panel restored from the session on another site's page (an auth provider, a followed link) is sent back to its own site once, on its first real page load.
+- Panel URLs are normalised and allow-listed to http(s) before they are stored or loaded. Userinfo (`https://user:password@host/`) is removed first, so it never reaches prefs; startup rewrites any that an older version stored.
+- In the finder, text that parses as an http(s) URL (`https://` is assumed when no scheme is typed) opens as that URL, in a new tab with the destination's own principal. Anything else is a search: the default search engine builds the URL, and the result is loaded only if it is http(s).
+- A panel only remembers a page as "where it was" if it is on the panel's own origin. Editing a panel to another site forgets it, and a remembered URL on another origin is never reopened. A panel restored from the session on another site's page (an auth provider, a followed link) is sent back to its own site once, on its first real page load.
 
 **Permission prompts, fullscreen and the URL bar use Firefox's own UI.** While a panel is open, its tab is `gBrowser.selectedTab`. That means:
 - Camera, microphone, location and notification prompts from the panel appear in the URL bar, attributed to the panel's site.
@@ -90,9 +92,9 @@ It is a frame script and not a `JSWindowActor` because, measured on Zen 1.22.3b,
 **What is stored.** All state is stored in `sine.web-panels.*` prefs:
 - the panel list (http(s) URLs and names you chose);
 - width, shortcut modifier, navigation order, resizer colour (validated before it becomes CSS), and the collapsed flag;
-- per panel, the last same-origin URL and the site name of the last title.
+- per panel, the last same-origin URL.
 
-No credentials, cookies or form data are stored. Titles are stored as the site name only ("Gmail"), never the full tab title, which for Gmail includes the account address.
+The mod stores no cookies, no form data, no page titles, and no credentials in URLs (userinfo is removed, see above). A remembered URL can still carry whatever the site itself puts in its path or query, see "Last-visited URLs" below. The site name the finder matches ("Gmail" for `mail.google.com`) is taken from the tab title and kept in memory for the session only; a name that should survive a restart is the one you type in Edit. Firefox's own session store keeps every tab's title, panels included, as it does for any tab.
 
 ## What this does not cover
 
@@ -117,5 +119,7 @@ Read this part before relying on the mod:
   - the private-window origin attributes;
   - the `on…` attribute refusal;
   - a source check that no shipped script asks for `getSystemPrincipal`, `addTrustedTab` or `openTrustedLinkIn`.
+
+  `scripts/tests/controller.test.mjs` covers the stored state: no page title fragment at rest, userinfo removed on edit and at startup, a cross-origin edit forgetting the old location, and a restored panel returning to its own site.
 - **Dangerous sinks:** `grep -nE "innerHTML|outerHTML|insertAdjacentHTML|eval\(|new Function|DOMParser|loadSubScript|oncommand|getSystemPrincipal" scripts/*.mjs scripts/*.js` should print only comments.
 - **Process and principal:** with a panel open, the Browser Toolbox shows its `<browser>` with a `webIsolated=` remote type and the site's own `contentPrincipal`. So does `about:processes`.
