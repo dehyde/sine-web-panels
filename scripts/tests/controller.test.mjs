@@ -1024,6 +1024,7 @@ test("a panel deleted in another window is closed here and leaves the rail", () 
 
   assert.equal(bTab.closing, true);
   assert.equal(railButton(b, "panel-2"), null);
+  assert.notEqual(b.root().getAttribute("open"), "true", "the open panel closes with its tab");
 });
 
 test("a panel added in another window appears on this window's rail", () => {
