@@ -967,6 +967,50 @@ test("a home change within the same site leaves the other window's open panel al
   assert.notEqual(bTab.closing, true);
 });
 
+test("a panel re-homed in another window loses the page name this window took from the old site", () => {
+  const { app: a } = mountWithPanels(["https://old.example/"]);
+  const b = secondWindow(a);
+  railButton(b, "panel-1").dispatch("click");
+  const bTab = b.window.gBrowser.selectedTab;
+  bTab.label = "Inbox - Gmail";
+  b.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: bTab });
+
+  editPanel(a, "panel-1", "https://new.example/");
+
+  b.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  const input = b.document.querySelector("#sine-web-panels-finder input");
+  input.value = "gmail";
+  input.dispatch("input");
+  assert.equal(b.document.querySelectorAll(".sine-web-panels-finder-panel").length, 0);
+});
+
+test("a same-site home change leaves the other window's panel alone even while it is on another site", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/"]);
+  const b = secondWindow(a);
+  railButton(b, "panel-1").dispatch("click");
+  const bTab = b.window.gBrowser.selectedTab;
+  bTab.linkedBrowser.currentURI.spec = "https://accounts.auth.example/login";
+
+  editPanel(a, "panel-1", "https://mail.example/u/1/");
+
+  assert.notEqual(bTab.closing, true, "mid-login on the provider: the user's business");
+  assert.equal(b.root().getAttribute("open"), "true");
+});
+
+test("an open finder in this window shows a panel added in another window", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/"]);
+  const b = secondWindow(a);
+  b.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  const before = b.document.querySelectorAll(".sine-web-panels-finder-panel").length;
+
+  a.prefs.setStringPref(PREFS.items, JSON.stringify([
+    { type: "panel", id: "panel-1", url: "https://mail.example/" },
+    { type: "panel", id: "panel-9", url: "https://chat.example/" },
+  ]));
+
+  assert.equal(b.document.querySelectorAll(".sine-web-panels-finder-panel").length, before + 1);
+});
+
 test("a panel added in another window appears on this window's rail", () => {
   const { app: a } = mountWithPanels(["https://mail.example/"]);
   const b = secondWindow(a);

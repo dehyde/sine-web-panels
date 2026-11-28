@@ -518,13 +518,14 @@ export class SineWebPanels {
   }
 
   // Another window's add, edit, move or delete lands here (so do this window's
-  // own writes, which re-render anyway). A panel re-homed to another site has
-  // its tab unloaded unless the tab is already on the new site, as the editing
-  // window does with its own; otherwise a stale tab, or a restored one not yet
-  // shown, keeps the old site. Measured in Zen 1.22.1b (2026-11-28): a lazily
-  // restored tab reports its saved URL, so the restore check runs at adoption
-  // and never sees a later edit. "Set current page as home" keeps its tab: it
-  // is on the new home.
+  // own writes, which re-render anyway). When a panel's home moves to another
+  // site, this window forgets the page name it took from the old site and
+  // unloads its tab for the panel unless that tab is already on the new site.
+  // Without that, a stale tab, or a restored one not yet shown, keeps the old
+  // site. Measured in Zen 1.22.1b (2026-11-28): a lazily restored tab reports
+  // its saved URL, so the restore check runs at adoption and never sees a later
+  // edit. A same-site change leaves the tab alone, wherever it has navigated.
+  // "Set current page as home" keeps its tab, because the tab is on the new home.
   #onItemsChanged() {
     if (!this.#root || !this.#store.enabled) {
       return;
@@ -537,15 +538,19 @@ export class SineWebPanels {
     }
     for (const item of this.#store.items) {
       const old = before.get(item.id);
-      if (old === undefined || old === item.url || !isPanel(item)) {
+      if (old === undefined || !isPanel(item) || sameOrigin(old, item.url)) {
         continue;
       }
+      this.#store.forgetTitle(item.id);
       const spec = this.#runtime?.getBrowser(item.id)?.currentURI?.spec;
       if (spec && !sameOrigin(spec, item.url)) {
         this.#unloadPanel(item.id);
       }
     }
     this.#render();
+    if (this.#finder && !this.#finder.hidden) {
+      this.#renderFinder();
+    }
   }
 
   // Created in #mount and again when the mod is re-enabled: disabling removes
