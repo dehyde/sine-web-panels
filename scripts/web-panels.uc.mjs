@@ -309,6 +309,7 @@ export class SineWebPanels {
       Services.prefs.removeObserver(WebPanelsStore.prefs.enabled, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+      Services.prefs.removeObserver(WebPanelsStore.prefs.items, this.#prefObserver);
     }
     if (this.#tabsProgressListener) {
       this.window.gBrowser?.removeTabsProgressListener?.(this.#tabsProgressListener);
@@ -469,7 +470,9 @@ export class SineWebPanels {
       return;
     }
 
-    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#items);
+    // Saved prefs, not this window's #items: a restored tab whose panel was
+    // deleted in another window is swept, not adopted.
+    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#store.items);
     for (const id of adopted) {
       this.#restoredUnchecked.add(id);
       this.#checkRestoredOrigin(id, this.#runtime.getBrowser(id));
@@ -499,6 +502,8 @@ export class SineWebPanels {
           this.#applyResizerColor();
         } else if (prefName === WebPanelsStore.prefs.navigationOrder) {
           this.#syncNavigationOrder();
+        } else if (prefName === WebPanelsStore.prefs.items) {
+          this.#onItemsChanged();
         }
       },
     };
@@ -509,6 +514,43 @@ export class SineWebPanels {
     // Unlike `collapsed`, this one is appearance and belongs to every window.
     Services.prefs.addObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
     Services.prefs.addObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+    Services.prefs.addObserver(WebPanelsStore.prefs.items, this.#prefObserver);
+  }
+
+  // Another window's add, edit, move or delete lands here (so do this window's
+  // own writes, which re-render anyway). When a panel's home moves to another
+  // site, this window forgets the page name it took from the old site and
+  // unloads its tab for the panel unless that tab is already on the new site.
+  // Without that, a stale tab, or a restored one not yet shown, keeps the old
+  // site. Measured in Zen 1.22.1b (2026-11-28): a lazily restored tab reports
+  // its saved URL, so the restore check runs at adoption and never sees a later
+  // edit. A same-site change leaves the tab alone, wherever it has navigated.
+  // "Set current page as home" keeps its tab, because the tab is on the new home.
+  #onItemsChanged() {
+    if (!this.#root || !this.#store.enabled) {
+      return;
+    }
+    const before = new Map();
+    for (const item of this.#items) {
+      if (isPanel(item)) {
+        before.set(item.id, item.url);
+      }
+    }
+    for (const item of this.#store.items) {
+      const old = before.get(item.id);
+      if (old === undefined || !isPanel(item) || sameOrigin(old, item.url)) {
+        continue;
+      }
+      this.#store.forgetTitle(item.id);
+      const spec = this.#runtime?.getBrowser(item.id)?.currentURI?.spec;
+      if (spec && !sameOrigin(spec, item.url)) {
+        this.#unloadPanel(item.id);
+      }
+    }
+    this.#render();
+    if (this.#finder && !this.#finder.hidden) {
+      this.#renderFinder();
+    }
   }
 
   // Created in #mount and again when the mod is re-enabled: disabling removes
@@ -1241,15 +1283,13 @@ export class SineWebPanels {
     browser.addEventListener("load", update, { signal: this.#abortController.signal });
   }
 
-  // Only remember same-origin destinations: an auth bounce through a provider
-  // must never become the page the panel reopens on.
+  // Only same-origin destinations are remembered (an auth bounce through a
+  // provider must never become the page the panel reopens on). rememberUrl
+  // checks against the panel in prefs; a pre-filter on this window's item
+  // would drop pages on a home address changed in another window.
   #rememberLocation(item, browser) {
     const spec = browser?.currentURI?.spec;
-    if (!spec) {
-      return;
-    }
-
-    if (sameOrigin(spec, item.url)) {
+    if (spec) {
       this.#store.rememberUrl(item.id, spec);
     }
   }
@@ -2234,7 +2274,10 @@ export class SineWebPanels {
       return;
     }
     this.#restoredUnchecked.delete(panelId);
-    const item = this.#items.find(entry => entry.id === panelId);
+    // Saved prefs, not this window's #items: a home address changed in another
+    // window must decide here, or a stale copy keeps the old site (or sends a
+    // tab already on the new site back to the old one). Review on #10, 2026-11-27.
+    const item = this.#store.items.find(entry => entry.id === panelId);
     if (!item || sameOrigin(spec, item.url)) {
       return;
     }

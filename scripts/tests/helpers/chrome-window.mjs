@@ -377,7 +377,9 @@ export function createPrefs(initial = {}) {
  * driving it: the clock has to be pumped by hand so timed behaviour (the peek
  * timer) is asserted rather than waited on.
  */
-export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
+// sharedPrefs: a second window on the same pref branch, observers included, as
+// real windows are.
+export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWidth = 1600 } = {}) {
   const document = new FakeDocument();
   const timers = new Map();
   let nextTimer = 1;
@@ -554,7 +556,7 @@ export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
 
   globalThis.Services = {
     appinfo: { OS: "Linux" },
-    prefs: createPrefs(prefs),
+    prefs: sharedPrefs ?? createPrefs(prefs),
     obs: {
       addObserver: (observer, topic) => {
         if (!observerTopics.has(topic)) observerTopics.set(topic, []);
