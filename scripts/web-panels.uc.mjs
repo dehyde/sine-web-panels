@@ -6,6 +6,9 @@ import {
   SEPARATOR_TYPE,
   WebPanelsStore,
   clampWebPanelWidth,
+  loadPrincipalFor,
+  prettyPanelName,
+  sameOrigin,
   normalizeWebPanelUrl,
   normalizeResizerColor,
   webPanelSideForSidebar,
@@ -21,26 +24,6 @@ import {
 //   "(2) WhatsApp"                                  -> "WhatsApp"
 // Take the trailing segment after a separator, minus any unread-count prefix,
 // so panels name themselves without anyone typing anything.
-function prettyPanelName(rawTitle) {
-  const stripped = String(rawTitle ?? "")
-    .replace(/^\s*[([]\d{1,4}[)\]]\s*/, "")
-    .trim();
-  if (!stripped) {
-    return null;
-  }
-
-  const parts = stripped
-    .split(/\s+[-–—|·:]\s+/)
-    .map(part => part.trim())
-    .filter(Boolean);
-  if (!parts.length) {
-    return stripped;
-  }
-
-  const last = parts[parts.length - 1];
-  // A long trailing segment is a headline, not a site name.
-  return last.length <= 40 ? last : parts[0];
-}
 
 function panelIndexFromEvent(event) {
   const match = /^(?:Digit|Numpad)([0-9])$/.exec(event.code || "");
@@ -158,6 +141,44 @@ function displayCount(count) {
   return Number.isInteger(count) && count > 0 ? (count > 99 ? "99+" : String(count)) : "";
 }
 
+// The only way chrome UI gets attributes. Event-handler attributes (on*) are
+// refused outright: Mozilla's parent-process hardening (meta bug 1935985, CSP
+// on browser.xhtml) exists because of exactly this shape — a Pwn2Own escape,
+// bug 1782102, got the parent to run tab.setAttribute(name, data[name]) with
+// name="onoverflow". Every caller passes literal names today; this keeps it so.
+export function setElementAttributes(element, attrs = {}) {
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) {
+      continue;
+    }
+    if (/^on/i.test(name)) {
+      console.warn(`[Web Panels] Refused event-handler attribute "${name}".`);
+      continue;
+    }
+    if (name === "class" || name === "className") {
+      element.setAttribute("class", String(value));
+    } else if (name === "hidden" && value === "true") {
+      element.hidden = true;
+    } else {
+      element.setAttribute(name, String(value));
+    }
+  }
+}
+
+// Measured 2026-10-05 on Zen 1.23b (Gecko 157): Services.search is undefined;
+// the search service is only reachable as a module. Older builds still have
+// Services.search.
+function searchService() {
+  if (globalThis.Services?.search) {
+    return Services.search;
+  }
+  try {
+    return ChromeUtils.importESModule("moz-src:///toolkit/components/search/SearchService.sys.mjs").SearchService;
+  } catch {
+    return null;
+  }
+}
+
 function fallbackFaviconUrl(panelUrl) {
   try {
     return new URL("/favicon.ico", panelUrl).href;
@@ -223,6 +244,11 @@ export class SineWebPanels {
   // can arrive before the reset page commits.
   #homeResetPhase = null;
   #escapeTimer = null;
+  // Panels adopted from a restored session, until their page's origin has
+  // been checked against the panel's own. SessionStore saves wherever the
+  // panel was — an auth provider, a link it followed — while the mod only
+  // ever remembers same-origin URLs (audit 2026-10-02, finding 3).
+  #restoredUnchecked = new Set();
   #heldModifiers = new Set();
   // Frame scripts live per frame loader; a cross-process navigation brings a
   // new one, which needs the script again.
@@ -239,6 +265,8 @@ export class SineWebPanels {
   init() {
     this.destroyExistingRoot();
     this.#items = this.#store.loadItems({ persistNormalized: true });
+    this.#store.scrubUrls(this.#items);
+    this.#store.scrubTitles();
     this.#mount();
     this.#runtime = new WebPanelsRuntime(this.window);
     this.#applyEnabledState();
@@ -281,6 +309,7 @@ export class SineWebPanels {
       Services.prefs.removeObserver(WebPanelsStore.prefs.enabled, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+      Services.prefs.removeObserver(WebPanelsStore.prefs.items, this.#prefObserver);
     }
     if (this.#tabsProgressListener) {
       this.window.gBrowser?.removeTabsProgressListener?.(this.#tabsProgressListener);
@@ -390,50 +419,7 @@ export class SineWebPanels {
     this.document.addEventListener("keydown", this.#onKeyDown, { signal });
     this.document.addEventListener("keyup", this.#onKeyUp, { signal });
     this.window.messageManager?.addMessageListener(ESCAPE_MESSAGE, this.#escapeListener);
-    this.#tabsProgressListener = {
-      onLocationChange: (browser, webProgress, _request, _location, _flags) => {
-        const tab = this.window.gBrowser?.getTabForBrowser?.(browser);
-        const panelId = tab?.getAttribute?.("sine-web-panel-id");
-        if (!panelId) {
-          return;
-        }
-
-        // Only the panel's own document moves the reset along. Measured on
-        // Google (2026-10-02): an account-widget iframe commits right after
-        // the top-level STATE_STOP, which would otherwise read as the user
-        // navigating away.
-        if (this.#homeResetPanelId === panelId && webProgress?.isTopLevel !== false) {
-          if (this.#homeResetPhase === "loaded") {
-            this.#homeResetPanelId = null;
-            this.#homeResetPhase = null;
-          } else if (this.#homeResetPhase === "navigating") {
-            this.#homeResetPhase = "arrived";
-          }
-        }
-        const item = this.#items.find(entry => entry.id === panelId);
-        if (item) {
-          this.#rememberLocation(item, browser);
-        }
-        if (panelId === this.#activeId) {
-          this.#ensureEscapeScript(browser);
-          this.#updateNavState();
-        }
-      },
-      onStateChange: (browser, webProgress, _request, stateFlags) => {
-        if (
-          this.#homeResetPhase !== "arrived" ||
-          !webProgress?.isTopLevel ||
-          (stateFlags & (STATE_STOP | STATE_IS_WINDOW)) !== (STATE_STOP | STATE_IS_WINDOW)
-        ) {
-          return;
-        }
-        const tab = this.window.gBrowser?.getTabForBrowser?.(browser);
-        if (tab?.getAttribute?.("sine-web-panel-id") === this.#homeResetPanelId) {
-          this.#homeResetPhase = "loaded";
-        }
-      },
-    };
-    this.window.gBrowser?.addTabsProgressListener?.(this.#tabsProgressListener);
+    this.#attachTabsProgressListener();
     this.window.gBrowser?.tabContainer?.addEventListener("TabSelect", this.#onTabSelect, { signal });
     this.window.gBrowser?.tabContainer?.addEventListener("TabClose", this.#onTabClose, { signal });
     this.window.gBrowser?.tabContainer?.addEventListener("TabAttrModified", this.#onTabAttrModified, { signal });
@@ -484,7 +470,13 @@ export class SineWebPanels {
       return;
     }
 
-    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#items);
+    // Saved prefs, not this window's #items: a restored tab whose panel was
+    // deleted in another window is swept, not adopted.
+    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#store.items);
+    for (const id of adopted) {
+      this.#restoredUnchecked.add(id);
+      this.#checkRestoredOrigin(id, this.#runtime.getBrowser(id));
+    }
     if (adopted.length || swept.length) {
       console.log(
         `[Web Panels] Reclaimed ${adopted.length} restored panel tab(s), ` +
@@ -510,6 +502,8 @@ export class SineWebPanels {
           this.#applyResizerColor();
         } else if (prefName === WebPanelsStore.prefs.navigationOrder) {
           this.#syncNavigationOrder();
+        } else if (prefName === WebPanelsStore.prefs.items) {
+          this.#onItemsChanged();
         }
       },
     };
@@ -520,6 +514,103 @@ export class SineWebPanels {
     // Unlike `collapsed`, this one is appearance and belongs to every window.
     Services.prefs.addObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
     Services.prefs.addObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+    Services.prefs.addObserver(WebPanelsStore.prefs.items, this.#prefObserver);
+  }
+
+  // Another window's add, edit, move or delete lands here (so do this window's
+  // own writes, which re-render anyway). When a panel's home moves to another
+  // site, this window forgets the page name it took from the old site and
+  // unloads its tab for the panel unless that tab is already on the new site.
+  // Without that, a stale tab, or a restored one not yet shown, keeps the old
+  // site. Measured in Zen 1.22.1b (2026-11-28): a lazily restored tab reports
+  // its saved URL, so the restore check runs at adoption and never sees a later
+  // edit. A same-site change leaves the tab alone, wherever it has navigated.
+  // "Set current page as home" keeps its tab, because the tab is on the new home.
+  #onItemsChanged() {
+    if (!this.#root || !this.#store.enabled) {
+      return;
+    }
+    const before = new Map();
+    for (const item of this.#items) {
+      if (isPanel(item)) {
+        before.set(item.id, item.url);
+      }
+    }
+    for (const item of this.#store.items) {
+      const old = before.get(item.id);
+      if (old === undefined || !isPanel(item) || sameOrigin(old, item.url)) {
+        continue;
+      }
+      this.#store.forgetTitle(item.id);
+      const spec = this.#runtime?.getBrowser(item.id)?.currentURI?.spec;
+      if (spec && !sameOrigin(spec, item.url)) {
+        this.#unloadPanel(item.id);
+      }
+    }
+    this.#render();
+    if (this.#finder && !this.#finder.hidden) {
+      this.#renderFinder();
+    }
+  }
+
+  // Created in #mount and again when the mod is re-enabled: disabling removes
+  // it, and without it last-URL memory, the nav state and the Escape frame
+  // script's re-injection after a process switch all stop (audit 2026-10-02).
+  #attachTabsProgressListener() {
+    if (this.#tabsProgressListener) {
+      return;
+    }
+    this.#tabsProgressListener = this.#createTabsProgressListener();
+    this.window.gBrowser?.addTabsProgressListener?.(this.#tabsProgressListener);
+  }
+
+  #createTabsProgressListener() {
+    return {
+      onLocationChange: (browser, webProgress, _request, _location, _flags) => {
+        const tab = this.window.gBrowser?.getTabForBrowser?.(browser);
+        const panelId = tab?.getAttribute?.("sine-web-panel-id");
+        if (!panelId) {
+          return;
+        }
+
+        // Only the panel's own document moves the reset along. Measured on
+        // Google (2026-10-02): an account-widget iframe commits right after
+        // the top-level STATE_STOP, which would otherwise read as the user
+        // navigating away.
+        if (this.#homeResetPanelId === panelId && webProgress?.isTopLevel !== false) {
+          if (this.#homeResetPhase === "loaded") {
+            this.#homeResetPanelId = null;
+            this.#homeResetPhase = null;
+          } else if (this.#homeResetPhase === "navigating") {
+            this.#homeResetPhase = "arrived";
+          }
+        }
+        if (webProgress?.isTopLevel !== false) {
+          this.#checkRestoredOrigin(panelId, browser);
+        }
+        const item = this.#items.find(entry => entry.id === panelId);
+        if (item) {
+          this.#rememberLocation(item, browser);
+        }
+        if (panelId === this.#activeId) {
+          this.#ensureEscapeScript(browser);
+          this.#updateNavState();
+        }
+      },
+      onStateChange: (browser, webProgress, _request, stateFlags) => {
+        if (
+          this.#homeResetPhase !== "arrived" ||
+          !webProgress?.isTopLevel ||
+          (stateFlags & (STATE_STOP | STATE_IS_WINDOW)) !== (STATE_STOP | STATE_IS_WINDOW)
+        ) {
+          return;
+        }
+        const tab = this.window.gBrowser?.getTabForBrowser?.(browser);
+        if (tab?.getAttribute?.("sine-web-panel-id") === this.#homeResetPanelId) {
+          this.#homeResetPhase = "loaded";
+        }
+      },
+    };
   }
 
   #applyEnabledState() {
@@ -528,6 +619,7 @@ export class SineWebPanels {
     }
 
     if (this.#store.enabled) {
+      this.#attachTabsProgressListener();
       this.#root.removeAttribute("disabled");
       this.#syncChromeLayout();
       this.#render();
@@ -1191,22 +1283,13 @@ export class SineWebPanels {
     browser.addEventListener("load", update, { signal: this.#abortController.signal });
   }
 
-  // Only remember same-origin destinations: an auth bounce through a provider
-  // must never become the page the panel reopens on.
+  // Only same-origin destinations are remembered (an auth bounce through a
+  // provider must never become the page the panel reopens on). rememberUrl
+  // checks against the panel in prefs; a pre-filter on this window's item
+  // would drop pages on a home address changed in another window.
   #rememberLocation(item, browser) {
     const spec = browser?.currentURI?.spec;
-    if (!spec) {
-      return;
-    }
-
-    let sameOrigin = false;
-    try {
-      sameOrigin = new URL(spec).origin === new URL(item.url).origin;
-    } catch {
-      sameOrigin = false;
-    }
-
-    if (sameOrigin) {
+    if (spec) {
       this.#store.rememberUrl(item.id, spec);
     }
   }
@@ -1242,12 +1325,14 @@ export class SineWebPanels {
     if (!target || !browser) {
       return;
     }
+    const triggeringPrincipal = loadPrincipalFor(target.url, this.window);
+    if (!triggeringPrincipal) {
+      return;
+    }
     this.#homeResetPanelId = target.id;
     this.#homeResetPhase = "navigating";
     this.#store.forgetUrl(target.id);
-    browser.loadURI(Services.io.newURI(target.url), {
-      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
-    });
+    browser.loadURI(Services.io.newURI(target.url), { triggeringPrincipal });
   }
 
   // Promote wherever the panel is now to its configured home. Sites whose URL
@@ -1260,7 +1345,9 @@ export class SineWebPanels {
     if (!spec || !normalizeWebPanelUrl(spec)) {
       return;
     }
-    this.#store.updatePanel(item.id, spec, item.name ?? null);
+    // null keeps the name in prefs: this window's copy of the item can be
+    // older than a rename made in another window.
+    this.#store.updatePanel(item.id, spec, null);
     this.#store.forgetUrl(item.id);
     this.#render();
   }
@@ -1343,10 +1430,11 @@ export class SineWebPanels {
     let newTab = null;
 
     try {
-      newTab = gBrowser?.addTrustedTab?.(url, {
+      const triggeringPrincipal = loadPrincipalFor(url, this.window);
+      newTab = triggeringPrincipal && gBrowser?.addTab?.(url, {
         inBackground: true,
         skipBackgroundNotify: true,
-        triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+        triggeringPrincipal,
       });
       if (!newTab) {
         return;
@@ -1492,7 +1580,6 @@ export class SineWebPanels {
 
     const groups = [];
 
-    const titles = this.#store.lastTitles;
     const panels = this.#items
       .filter(isPanel)
       .filter(item =>
@@ -1501,7 +1588,7 @@ export class SineWebPanels {
           item.name,
           item.title,
           item.url,
-          titles[item.id],
+          this.#store.titleFor(item.id),
           this.#runtime?.get(item.id)?.tab?.label
         )
       )
@@ -1578,13 +1665,13 @@ export class SineWebPanels {
   }
 
   // Precedence: a name the user typed, then one derived from the page title
-  // (remembered across restarts), then the hostname we started with.
+  // (this session only), then the hostname we started with.
   #panelName(item) {
     if (item.name) {
       return item.name;
     }
     const live = this.#runtime?.get(item.id)?.tab?.label;
-    const remembered = this.#store.lastTitles[item.id];
+    const remembered = this.#store.titleFor(item.id);
     return prettyPanelName(live || remembered) || item.title || item.url;
   }
 
@@ -1634,10 +1721,7 @@ export class SineWebPanels {
       if (url) {
         this.#openInNewTab(url);
       } else {
-        this.window.openTrustedLinkIn?.(
-          this.window.BrowserSearch?.searchURL?.(entry.query) ?? entry.query,
-          "tab"
-        );
+        this.#searchInNewTab(entry.query);
       }
     }
   }
@@ -2178,12 +2262,39 @@ export class SineWebPanels {
     }
   };
 
+  // A restored tab often has no page yet (lazy restore): about:blank until it
+  // is first shown. The check therefore waits for a real top-level location
+  // and runs once; afterwards cross-origin navigation is the user's business.
+  #checkRestoredOrigin(panelId, browser) {
+    if (!this.#restoredUnchecked.has(panelId) || !browser) {
+      return;
+    }
+    const spec = browser.currentURI?.spec ?? "";
+    if (!spec || spec === "about:blank") {
+      return;
+    }
+    this.#restoredUnchecked.delete(panelId);
+    // Saved prefs, not this window's #items: a home address changed in another
+    // window must decide here, or a stale copy keeps the old site (or sends a
+    // tab already on the new site back to the old one). Review on #10, 2026-11-27.
+    const item = this.#store.items.find(entry => entry.id === panelId);
+    if (!item || sameOrigin(spec, item.url)) {
+      return;
+    }
+    const url = this.#store.resolveUrl(item);
+    const triggeringPrincipal = loadPrincipalFor(url, this.window);
+    if (triggeringPrincipal) {
+      browser.loadURI(Services.io.newURI(url), { triggeringPrincipal });
+    }
+  }
+
   #onPageEscape(browser, verdict) {
     if (this.#escapeTimer === null || browser !== this.#activePanelBrowser()) {
       return;
     }
     this.#cancelPendingEscape();
-    if (!verdict?.consumed) {
+    // Strict: the verdict comes from a content process.
+    if (verdict?.consumed !== true) {
       this.#closePanel();
     }
   }
@@ -2508,16 +2619,34 @@ export class SineWebPanels {
     return tab?.getAttribute?.("sine-web-panel-tab") === "true";
   }
 
+  // The finder's "Search for …" row. It used to hand the raw text to
+  // openTrustedLinkIn when BrowserSearch.searchURL was missing — a system
+  // principal load of whatever was typed. The default engine builds the URL;
+  // anything that does not come back as http(s) is dropped by #openInNewTab.
+  async #searchInNewTab(query) {
+    try {
+      const engine = await searchService()?.getDefault();
+      const url = engine?.getSubmission(query)?.uri?.spec;
+      if (url) {
+        this.#openInNewTab(url);
+      }
+    } catch (error) {
+      console.warn("[Web Panels] Could not build a search URL.", error);
+    }
+  }
+
+  // openWebLinkIn / addTab rather than their Trusted twins, which exist to
+  // load with the system principal.
   #openInNewTab(url) {
-    if (typeof this.window.openTrustedLinkIn === "function") {
-      this.window.openTrustedLinkIn(url, "tab", {
-        triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
-      });
+    const triggeringPrincipal = loadPrincipalFor(url, this.window);
+    if (!triggeringPrincipal) {
       return;
     }
-    this.window.gBrowser?.addTrustedTab?.(url, {
-      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
-    });
+    if (typeof this.window.openWebLinkIn === "function") {
+      this.window.openWebLinkIn(url, "tab", { triggeringPrincipal });
+      return;
+    }
+    this.window.gBrowser?.addTab?.(url, { triggeringPrincipal });
   }
 
   #findItemElement(id) {
@@ -2559,18 +2688,7 @@ export class SineWebPanels {
   }
 
   #setAttributes(element, attrs = {}) {
-    for (const [name, value] of Object.entries(attrs)) {
-      if (value === null || value === undefined || value === false) {
-        continue;
-      }
-      if (name === "class" || name === "className") {
-        element.setAttribute("class", String(value));
-      } else if (name === "hidden" && value === "true") {
-        element.hidden = true;
-      } else {
-        element.setAttribute(name, String(value));
-      }
-    }
+    setElementAttributes(element, attrs);
   }
 }
 

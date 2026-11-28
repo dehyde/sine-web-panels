@@ -106,6 +106,7 @@ const PREFS = Object.freeze({
   shortcutModifier: "sine.web-panels.shortcut-modifier",
   navigationOrder: "sine.web-panels.navigation-order",
   lastUrls: "sine.web-panels.last-urls",
+  // Written by versions before 2026-11; now only ever cleared (scrubTitles).
   lastTitles: "sine.web-panels.last-titles",
   resizerColor: "sine.web-panels.resizer-color",
 });
@@ -201,10 +202,70 @@ export function normalizeWebPanelUrl(rawUrl) {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       return null;
     }
+    // Panel URLs are written to prefs.js in plain text, so userinfo
+    // (https://user:password@host/) is dropped rather than persisted.
+    url.username = "";
+    url.password = "";
     return url.href;
   } catch {
     return null;
   }
+}
+
+export function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+// The triggering principal for every page load the mod starts. It used to be
+// the system principal; with it, the redirect-time CheckLoadURI is a
+// pass-through, so a panel's server (or a MITM on an http: panel) answering
+// 302 → file:/about:/chrome: was not stopped the way it is for a page's own
+// navigation (audit 2026-10-02). The destination's own content principal keeps
+// the load same-site, so SameSite=Strict cookies are still sent — a null
+// principal would make it a cross-site navigation and open some sites logged
+// out — and Firefox blocks those redirects. Anything but http(s) gets no
+// principal at all, so a caller cannot load it.
+export function loadPrincipalFor(url, chromeWindow = null) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const href = parsed.href;
+  const privateBrowsing = chromeWindow?.PrivateBrowsingUtils?.isWindowPrivate?.(chromeWindow) === true;
+  return Services.scriptSecurityManager.createContentPrincipal(
+    Services.io.newURI(href),
+    privateBrowsing ? { privateBrowsingId: 1 } : {}
+  );
+}
+
+export function prettyPanelName(rawTitle) {
+  const stripped = String(rawTitle ?? "")
+    .replace(/^\s*[([]\d{1,4}[)\]]\s*/, "")
+    .trim();
+  if (!stripped) {
+    return null;
+  }
+
+  const parts = stripped
+    .split(/\s+[-–—|·:]\s+/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (!parts.length) {
+    return stripped;
+  }
+
+  const last = parts[parts.length - 1];
+  // A long trailing segment is a headline, not a site name.
+  return last.length <= 40 ? last : parts[0];
 }
 
 export function titleFromUrl(url) {
@@ -278,6 +339,11 @@ function setStringPref(name, value) {
 
 export class WebPanelsStore {
   static prefs = PREFS;
+
+  // Page-derived panel names, for this window's session only. A tab title is
+  // page-controlled text ("Payroll Q4", an account address), so none of it is
+  // written to prefs; a name that must survive a restart is the user's Name.
+  #sessionTitles = new Map();
 
   get enabled() {
     return Services.prefs.getBoolPref(PREFS.enabled, true);
@@ -355,23 +421,51 @@ export class WebPanelsStore {
   }
 
   // The URL a panel should open on: where it was last, falling back to its
-  // configured home.
+  // configured home. A remembered URL on another origin is stale — the panel
+  // was edited to a new site — and must never be reopened.
   resolveUrl(item) {
     const remembered = normalizeWebPanelUrl(this.lastUrls[item.id]);
-    return remembered ?? item.url;
+    return remembered && sameOrigin(remembered, item.url) ? remembered : item.url;
   }
 
+  // Checked against the panel list in prefs, not the caller's copy: another
+  // window may have moved the panel to a new site since this one last
+  // rendered, and its tab can still be navigating on the old one.
   rememberUrl(id, rawUrl) {
     const url = normalizeWebPanelUrl(rawUrl);
     if (!url || !id) {
       return;
     }
+    // Unchanged first: this runs on every location change, iframes included,
+    // and an entry that is already there was checked when it was written.
     const next = this.lastUrls;
     if (next[id] === url) {
       return;
     }
+    const home = this.items.find(item => item.id === id && item.type === PANEL_TYPE)?.url;
+    if (!home || !sameOrigin(url, home)) {
+      return;
+    }
     next[id] = url;
     this.lastUrls = next;
+  }
+
+  // Run at startup. Drops what older versions could leave behind: entries for
+  // panels that no longer exist or now point at another site, and userinfo.
+  scrubUrls(items) {
+    const homes = new Map(items.filter(item => item.type === PANEL_TYPE).map(item => [item.id, item.url]));
+    const stored = this.lastUrls;
+    const next = {};
+    for (const [id, raw] of Object.entries(stored)) {
+      const url = normalizeWebPanelUrl(raw);
+      const home = homes.get(id);
+      if (url && home && sameOrigin(url, home)) {
+        next[id] = url;
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(stored)) {
+      this.lastUrls = next;
+    }
   }
 
   forgetUrl(id) {
@@ -384,40 +478,26 @@ export class WebPanelsStore {
   }
 
   // Panels are titled by hostname ("mail.google.com"), which is not what anyone
-  // searches for. Remember the page's own title so the finder can match "gmail".
-  get lastTitles() {
-    try {
-      const parsed = JSON.parse(readStringPref(PREFS.lastTitles, "{}"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
+  // searches for, so the finder also matches the site name taken from the
+  // page title — kept in memory only. Older versions persisted it; that pref
+  // is removed at startup.
+  scrubTitles() {
+    Services.prefs.clearUserPref(PREFS.lastTitles);
   }
 
-  set lastTitles(value) {
-    setStringPref(PREFS.lastTitles, JSON.stringify(value ?? {}));
+  titleFor(id) {
+    return this.#sessionTitles.get(id) ?? null;
   }
 
   rememberTitle(id, title) {
-    const clean = (title ?? "").trim();
-    if (!id || !clean) {
-      return;
+    const clean = prettyPanelName(title);
+    if (id && clean) {
+      this.#sessionTitles.set(id, clean);
     }
-    const next = this.lastTitles;
-    if (next[id] === clean) {
-      return;
-    }
-    next[id] = clean;
-    this.lastTitles = next;
   }
 
   forgetTitle(id) {
-    const next = this.lastTitles;
-    if (!(id in next)) {
-      return;
-    }
-    delete next[id];
-    this.lastTitles = next;
+    this.#sessionTitles.delete(id);
   }
 
   get items() {
@@ -489,6 +569,11 @@ export class WebPanelsStore {
       return null;
     }
 
+    // A new site makes the remembered location and page name stale.
+    if (!sameOrigin(nextItems[index].url, url)) {
+      this.forgetUrl(id);
+      this.forgetTitle(id);
+    }
     nextItems[index] = {
       ...nextItems[index],
       title: titleFromUrl(url),

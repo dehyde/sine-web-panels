@@ -154,6 +154,15 @@ export class FakeElement {
     }
   }
 
+  prepend(...nodes) {
+    for (const node of nodes.reverse()) {
+      if (!node) continue;
+      node.parentNode?.removeChild?.(node);
+      node.parentNode = this;
+      this.children.unshift(node);
+    }
+  }
+
   appendChild(node) {
     this.append(node);
     return node;
@@ -209,6 +218,8 @@ export class FakeElement {
   matches(selector) {
     return matchesCompound(this, lastCompound(selector));
   }
+
+  scrollIntoView() {}
 
   closest(selector) {
     let node = this;
@@ -366,7 +377,9 @@ export function createPrefs(initial = {}) {
  * driving it: the clock has to be pumped by hand so timed behaviour (the peek
  * timer) is asserted rather than waited on.
  */
-export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
+// sharedPrefs: a second window on the same pref branch, observers included, as
+// real windows are.
+export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWidth = 1600 } = {}) {
   const document = new FakeDocument();
   const timers = new Map();
   let nextTimer = 1;
@@ -475,7 +488,15 @@ export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
       },
       tabContainer: new FakeElement("tabs", document),
       tabpanels: null,
-      addTrustedTab(url) {
+      // Every load the controller starts, with the principal it asked for, so
+      // tests can assert that nothing loads web content as the system.
+      loads: [],
+      addTrustedTab(url, options = {}) {
+        this.loads.push({ via: "addTrustedTab", url, principal: options.triggeringPrincipal });
+        return this._addTab(url);
+      },
+      addTab(url, options = {}) {
+        this.loads.push({ via: "addTab", url, principal: options.triggeringPrincipal });
         return this._addTab(url);
       },
       // Builds the slice of Zen's tab deck that #openSurface anchors to:
@@ -505,8 +526,12 @@ export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
         return tab;
       },
       hideTab() {},
+      // Firefox dispatches TabClose synchronously from removeTab, before the tab
+      // leaves the strip; the controller closes an open panel from that event.
       removeTab(tab) {
+        if (tab.closing) return;
         tab.closing = true;
+        this.tabContainer.dispatch("TabClose", { target: tab });
         const index = this.tabs.indexOf(tab);
         if (index !== -1) this.tabs.splice(index, 1);
       },
@@ -535,7 +560,7 @@ export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
 
   globalThis.Services = {
     appinfo: { OS: "Linux" },
-    prefs: createPrefs(prefs),
+    prefs: sharedPrefs ?? createPrefs(prefs),
     obs: {
       addObserver: (observer, topic) => {
         if (!observerTopics.has(topic)) observerTopics.set(topic, []);
@@ -547,7 +572,14 @@ export function createChromeWindow({ prefs = {}, viewportWidth = 1600 } = {}) {
         if (index !== -1) list.splice(index, 1);
       },
     },
-    scriptSecurityManager: { getSystemPrincipal: () => "system-principal" },
+    scriptSecurityManager: {
+      getSystemPrincipal: () => ({ kind: "system" }),
+      createContentPrincipal: (uri, originAttributes) => ({
+        kind: "content",
+        origin: new URL(uri.spec).origin,
+        originAttributes,
+      }),
+    },
     io: { newURI: spec => ({ spec }) },
   };
 
