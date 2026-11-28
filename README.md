@@ -48,7 +48,7 @@ On Windows layouts that have AltGr (US-International, Spanish, Polish, …), Win
 1. Install Sine for your browser.
 2. Open Sine Mods in browser settings.
 3. Add this repository as a custom/unpublished mod.
-4. Enable unsafe JavaScript if Sine requires it for local, non-store mods.
+4. Enable unsafe JavaScript if Sine requires it for local, non-store mods. The mod then runs with full chrome privileges; [SECURITY.md](SECURITY.md) explains what it does with them and what it does not protect against.
 5. Restart the browser if Sine does not hot-load chrome scripts.
 
 The mod is currently Zen-only. Other Firefox-family browsers would need a separate runtime path because this build depends on Zen's browser container/deck behavior.
