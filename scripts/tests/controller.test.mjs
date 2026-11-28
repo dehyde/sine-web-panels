@@ -1011,6 +1011,21 @@ test("an open finder in this window shows a panel added in another window", () =
   assert.equal(b.document.querySelectorAll(".sine-web-panels-finder-panel").length, before + 1);
 });
 
+test("a panel deleted in another window is closed here and leaves the rail", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/", "https://chat.example/"]);
+  const b = secondWindow(a);
+  railButton(b, "panel-2").dispatch("click");
+  const bTab = b.window.gBrowser.selectedTab;
+
+  railButton(a, "panel-2").dispatch("contextmenu");
+  [...a.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Delete Web Panel")
+    .dispatch("click");
+
+  assert.equal(bTab.closing, true);
+  assert.equal(railButton(b, "panel-2"), null);
+});
+
 test("a panel added in another window appears on this window's rail", () => {
   const { app: a } = mountWithPanels(["https://mail.example/"]);
   const b = secondWindow(a);
