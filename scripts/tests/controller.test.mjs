@@ -34,6 +34,7 @@ function keydown(code, modifiers = {}) {
 function mount(options = {}) {
   const harness = createChromeWindow({
     prefs: { [PREFS.enabled]: true, ...options.prefs },
+    sharedPrefs: options.sharedPrefs,
     viewportWidth: options.viewportWidth,
   });
   const controller = new SineWebPanels(harness.window);
@@ -818,6 +819,8 @@ test("setting the current page of another site as home forgets the old site's lo
 
   assert.equal(items(app)[0].url, "https://workspace.example/u/2/");
   assert.equal(lastUrls(app)["panel-1"], undefined);
+  assert.notEqual(app.window.gBrowser.tabs.find(tab => tab.linkedBrowser === browser)?.closing, true, "the page being made home stays open");
+  assert.equal(app.root().getAttribute("open"), "true");
 });
 
 test("Set current page as home keeps a name given in another window", () => {
@@ -912,6 +915,68 @@ test("a restored tab for a panel deleted in another window is removed, not adopt
 
   assert.equal(tab.closing, true);
   assert.equal(tab.getAttribute("sine-web-panel-id"), null);
+});
+
+// Windows on one pref branch, as in Firefox: every window observes the panel
+// list, so an edit in one reaches the others' rails and panel tabs.
+function secondWindow(a) {
+  const b = mount({ sharedPrefs: a.prefs });
+  b.addTab({ url: "https://plane.example/", select: true });
+  return b;
+}
+
+test("a restored tab re-homed in another window after adoption is unloaded and reopens on the new site", () => {
+  // Measured in Zen 1.22.1b: a lazily restored tab reports its saved URL, so
+  // the restore check runs at adoption, before any later edit.
+  const { app: a } = mountWithPanels(["https://old.example/"]);
+  const b = secondWindow(a);
+  const tab = b.addTab({ url: "https://old.example/deep" });
+  b.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  b.notify("sessionstore-windows-restored");
+  assert.deepEqual(loads, [], "checked at adoption: its own site then");
+
+  editPanel(a, "panel-1", "https://new.example/");
+
+  assert.equal(tab.closing, true);
+  railButton(b, "panel-1").dispatch("click");
+  assert.equal(b.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec, "https://new.example/");
+});
+
+test("a panel open in another window on the old site is closed when it is re-homed", () => {
+  const { app: a } = mountWithPanels(["https://old.example/"]);
+  const b = secondWindow(a);
+  railButton(b, "panel-1").dispatch("click");
+  const bTab = b.window.gBrowser.selectedTab;
+
+  editPanel(a, "panel-1", "https://new.example/");
+
+  assert.equal(bTab.closing, true);
+  assert.notEqual(b.root().getAttribute("open"), "true");
+});
+
+test("a home change within the same site leaves the other window's open panel alone", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/"]);
+  const b = secondWindow(a);
+  railButton(b, "panel-1").dispatch("click");
+  const bTab = b.window.gBrowser.selectedTab;
+
+  editPanel(a, "panel-1", "https://mail.example/u/1/");
+
+  assert.notEqual(bTab.closing, true);
+});
+
+test("a panel added in another window appears on this window's rail", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/"]);
+  const b = secondWindow(a);
+  a.prefs.setStringPref(PREFS.items, JSON.stringify([
+    { type: "panel", id: "panel-1", url: "https://mail.example/" },
+    { type: "panel", id: "panel-9", url: "https://chat.example/" },
+  ]));
+
+  railButton(b, "panel-9").dispatch("click");
+  assert.equal(b.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec, "https://chat.example/");
 });
 
 // --------------------------------------------------------------------------

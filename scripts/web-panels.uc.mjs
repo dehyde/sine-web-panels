@@ -309,6 +309,7 @@ export class SineWebPanels {
       Services.prefs.removeObserver(WebPanelsStore.prefs.enabled, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
       Services.prefs.removeObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+      Services.prefs.removeObserver(WebPanelsStore.prefs.items, this.#prefObserver);
     }
     if (this.#tabsProgressListener) {
       this.window.gBrowser?.removeTabsProgressListener?.(this.#tabsProgressListener);
@@ -501,6 +502,8 @@ export class SineWebPanels {
           this.#applyResizerColor();
         } else if (prefName === WebPanelsStore.prefs.navigationOrder) {
           this.#syncNavigationOrder();
+        } else if (prefName === WebPanelsStore.prefs.items) {
+          this.#onItemsChanged();
         }
       },
     };
@@ -511,6 +514,38 @@ export class SineWebPanels {
     // Unlike `collapsed`, this one is appearance and belongs to every window.
     Services.prefs.addObserver(WebPanelsStore.prefs.resizerColor, this.#prefObserver);
     Services.prefs.addObserver(WebPanelsStore.prefs.navigationOrder, this.#prefObserver);
+    Services.prefs.addObserver(WebPanelsStore.prefs.items, this.#prefObserver);
+  }
+
+  // Another window's add, edit, move or delete lands here (so do this window's
+  // own writes, which re-render anyway). A panel re-homed to another site has
+  // its tab unloaded unless the tab is already on the new site, as the editing
+  // window does with its own; otherwise a stale tab, or a restored one not yet
+  // shown, keeps the old site. Measured in Zen 1.22.1b (2026-11-28): a lazily
+  // restored tab reports its saved URL, so the restore check runs at adoption
+  // and never sees a later edit. "Set current page as home" keeps its tab: it
+  // is on the new home.
+  #onItemsChanged() {
+    if (!this.#root || !this.#store.enabled) {
+      return;
+    }
+    const before = new Map();
+    for (const item of this.#items) {
+      if (isPanel(item)) {
+        before.set(item.id, item.url);
+      }
+    }
+    for (const item of this.#store.items) {
+      const old = before.get(item.id);
+      if (old === undefined || old === item.url || !isPanel(item)) {
+        continue;
+      }
+      const spec = this.#runtime?.getBrowser(item.id)?.currentURI?.spec;
+      if (spec && !sameOrigin(spec, item.url)) {
+        this.#unloadPanel(item.id);
+      }
+    }
+    this.#render();
   }
 
   // Created in #mount and again when the mod is re-enabled: disabling removes
