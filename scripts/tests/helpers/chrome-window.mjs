@@ -526,8 +526,12 @@ export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWid
         return tab;
       },
       hideTab() {},
+      // Firefox dispatches TabClose synchronously from removeTab, before the tab
+      // leaves the strip; the controller closes an open panel from that event.
       removeTab(tab) {
+        if (tab.closing) return;
         tab.closing = true;
+        this.tabContainer.dispatch("TabClose", { target: tab });
         const index = this.tabs.indexOf(tab);
         if (index !== -1) this.tabs.splice(index, 1);
       },
