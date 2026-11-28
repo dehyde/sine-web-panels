@@ -469,7 +469,9 @@ export class SineWebPanels {
       return;
     }
 
-    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#items);
+    // Saved prefs, not this window's #items: a restored tab whose panel was
+    // deleted in another window is swept, not adopted.
+    const { adopted, swept } = this.#runtime.adoptRestoredTabs(this.#store.items);
     for (const id of adopted) {
       this.#restoredUnchecked.add(id);
       this.#checkRestoredOrigin(id, this.#runtime.getBrowser(id));
@@ -1241,15 +1243,13 @@ export class SineWebPanels {
     browser.addEventListener("load", update, { signal: this.#abortController.signal });
   }
 
-  // Only remember same-origin destinations: an auth bounce through a provider
-  // must never become the page the panel reopens on.
+  // Only same-origin destinations are remembered (an auth bounce through a
+  // provider must never become the page the panel reopens on). rememberUrl
+  // checks against the panel in prefs; a pre-filter on this window's item
+  // would drop pages on a home address changed in another window.
   #rememberLocation(item, browser) {
     const spec = browser?.currentURI?.spec;
-    if (!spec) {
-      return;
-    }
-
-    if (sameOrigin(spec, item.url)) {
+    if (spec) {
       this.#store.rememberUrl(item.id, spec);
     }
   }
@@ -2234,7 +2234,10 @@ export class SineWebPanels {
       return;
     }
     this.#restoredUnchecked.delete(panelId);
-    const item = this.#items.find(entry => entry.id === panelId);
+    // Saved prefs, not this window's #items: a home address changed in another
+    // window must decide here, or a stale copy keeps the old site (or sends a
+    // tab already on the new site back to the old one). Review on #10, 2026-11-27.
+    const item = this.#store.items.find(entry => entry.id === panelId);
     if (!item || sameOrigin(spec, item.url)) {
       return;
     }

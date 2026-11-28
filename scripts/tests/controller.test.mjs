@@ -865,6 +865,55 @@ test("another window still on the old site cannot write it back after a cross-or
   assert.equal(lastUrls(a)["panel-1"], undefined, "window B's stale copy of the panel list does not decide");
 });
 
+function lazyRestoreInB() {
+  const { app: a } = mountWithPanels(["https://old.example/"]);
+  const { app: b } = mountWithPanels(["https://old.example/"]);
+  globalThis.Services.prefs = a.prefs; // real windows share one pref branch
+  const tab = b.addTab({ url: "about:blank" });
+  b.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-1");
+  const loads = [];
+  tab.linkedBrowser.loadURI = uri => loads.push(uri.spec);
+  b.notify("sessionstore-windows-restored");
+  editPanel(a, "panel-1", "https://new.example/");
+  return { a, b, browser: tab.linkedBrowser, loads };
+}
+
+test("restore follows a home address changed in another window, not this window's copy", () => {
+  const { b, browser, loads } = lazyRestoreInB();
+
+  browser.currentURI.spec = "https://old.example/thread/7";
+  progress(b, browser).commit();
+
+  assert.deepEqual(loads, ["https://new.example/"]);
+});
+
+test("restore leaves a tab already on the new home's site there, whatever this window last drew", () => {
+  const { a, b, browser, loads } = lazyRestoreInB();
+
+  browser.currentURI.spec = "https://new.example/inbox";
+  progress(b, browser).commit();
+
+  assert.deepEqual(loads, [], "a stale copy would send it back to the old site");
+  assert.equal(lastUrls(a)["panel-1"], "https://new.example/inbox", "and the page on the new site is remembered");
+});
+
+test("a restored tab for a panel deleted in another window is removed, not adopted", () => {
+  const { app: a } = mountWithPanels(["https://mail.example/", "https://chat.example/"]);
+  const { app: b } = mountWithPanels(["https://mail.example/", "https://chat.example/"]);
+  globalThis.Services.prefs = a.prefs;
+  const tab = b.addTab({ url: "https://chat.example/room/4" });
+  b.window.SessionStore.setCustomTabValue(tab, "sineWebPanelBacking", "panel-2");
+
+  railButton(a, "panel-2").dispatch("contextmenu");
+  [...a.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === "Delete Web Panel")
+    .dispatch("click");
+  b.notify("sessionstore-windows-restored");
+
+  assert.equal(tab.closing, true);
+  assert.equal(tab.getAttribute("sine-web-panel-id"), null);
+});
+
 // --------------------------------------------------------------------------
 // Panel URLs are stored in plain text, so userinfo never reaches prefs.
 // --------------------------------------------------------------------------
