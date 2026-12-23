@@ -106,6 +106,10 @@ const STATE_IS_WINDOW = 0x80000;
 // out. Long enough to cross the gap to a panel button without chasing it.
 const PEEK_OUT_DELAY = 320;
 
+// Pointer travel, in px, before a press on the resize grip is a drag. The rail's
+// items use the same distance.
+const RESIZE_DRAG_THRESHOLD = 4;
+
 // Zen's native window fullscreen uses `inFullscreen`, but its browser chrome
 // remains available there. `inDOMFullscreen` is reserved for a page or video
 // taking over the window, when the rail must get out of the way.
@@ -414,6 +418,11 @@ export class SineWebPanels {
     this.window.addEventListener("pointerdown", this.#onWindowPointerDown, { signal, capture: true });
     this.window.addEventListener("pointermove", this.#onPointerMove, { signal });
     this.window.addEventListener("pointerup", this.#onPointerUp, { signal });
+    this.window.addEventListener("pointercancel", event => {
+      if (event.pointerId === this.#resizeState?.pointerId) {
+        this.#cancelResize();
+      }
+    }, { signal });
     this.window.addEventListener("resize", this.#onWindowResize, { signal });
     this.document.addEventListener("click", this.#onDocumentClick, { signal });
     this.document.addEventListener("keydown", this.#onKeyDown, { signal });
@@ -1067,6 +1076,7 @@ export class SineWebPanels {
     if (!this.#activeId) {
       return;
     }
+    this.#cancelResize();
 
     this.#root.removeAttribute("active");
     this.#root.removeAttribute("open");
@@ -1086,6 +1096,8 @@ export class SineWebPanels {
 
   #finishClosePanel() {
     this.#closeTimer = null;
+    // The grip can still be pressed while the panel animates out.
+    this.#cancelResize();
     if (this.#homeResetPanelId === this.#activeId) {
       this.#homeResetPanelId = null;
       this.#homeResetPhase = null;
@@ -1225,6 +1237,33 @@ export class SineWebPanels {
     );
   }
 
+  // Window coordinates of a pointer event seen by the window's or the document's
+  // listeners. Measured 2026-12-23 (Zen 1.27.1b): over a page that runs in the
+  // parent process (about:robots, about:preferences) they get the page's own
+  // event, whose clientX/Y count from the page's corner, not the window's, and
+  // whose screenX/Y are divided by the page's zoom too. Events over a remote page
+  // arrive targeted at its <browser>, in our document.
+  #windowX(event) {
+    const zoom = this.#pageZoom(event);
+    return zoom ? event.screenX * zoom - this.window.mozInnerScreenX : event.clientX;
+  }
+
+  #windowY(event) {
+    const zoom = this.#pageZoom(event);
+    return zoom ? event.screenY * zoom - this.window.mozInnerScreenY : event.clientY;
+  }
+
+  // The zoom of the page an event comes from, relative to the window's; 0 for an
+  // event of the window's own document.
+  #pageZoom({ target }) {
+    const targetDocument = target?.nodeType === 9 ? target : target?.ownerDocument;
+    if (!targetDocument || targetDocument === this.document) {
+      return 0;
+    }
+    const ratio = targetDocument.defaultView?.devicePixelRatio / this.window.devicePixelRatio;
+    return ratio || 1;
+  }
+
   #eventIsOnResizeEdge(event) {
     const panelElement = this.#activePanelSurface();
     if (!panelElement || this.#resizer?.hidden) {
@@ -1232,16 +1271,18 @@ export class SineWebPanels {
     }
 
     const rect = panelElement.getBoundingClientRect();
-    if (event.clientY < rect.top || event.clientY > rect.bottom) {
+    const y = this.#windowY(event);
+    if (y < rect.top || y > rect.bottom) {
       return false;
     }
 
+    const x = this.#windowX(event);
     const hitWidth = this.#resizeHitWidth();
     if (this.#placementSide() === "right") {
-      return event.clientX < rect.left && event.clientX >= rect.left - hitWidth;
+      return x < rect.left && x >= rect.left - hitWidth;
     }
 
-    return event.clientX > rect.right && event.clientX <= rect.right + hitWidth;
+    return x > rect.right && x <= rect.right + hitWidth;
   }
 
   #activePanelSurface() {
@@ -2152,9 +2193,14 @@ export class SineWebPanels {
   #onResizeStart(event) {
     const panelElement = this.#surfaceState?.panelContainer?.querySelector(".browserContainer");
     const width = panelElement?.getBoundingClientRect().width ?? this.#store.width;
+    const shownWidth = this.#clampWidth(width);
     this.#resizeState = {
-      startX: event.clientX,
+      pointerId: event.pointerId,
+      startX: this.#windowX(event),
       startWidth: width,
+      shownWidth,
+      width: shownWidth,
+      dragging: false,
       side: this.#placementSide(),
     };
     this.#setResizeHover(true);
@@ -2162,29 +2208,49 @@ export class SineWebPanels {
   }
 
   #resize(event) {
+    const x = this.#windowX(event);
+    if (!this.#resizeState.dragging) {
+      if (Math.abs(x - this.#resizeState.startX) < RESIZE_DRAG_THRESHOLD) {
+        return;
+      }
+      this.#resizeState.dragging = true;
+    }
     const delta = this.#resizeState.side === "right"
-      ? this.#resizeState.startX - event.clientX
-      : event.clientX - this.#resizeState.startX;
+      ? this.#resizeState.startX - x
+      : x - this.#resizeState.startX;
     const width = this.#clampWidth(this.#resizeState.startWidth + delta);
+    this.#resizeState.width = width;
     this.#root.style.setProperty("--sine-web-panels-width", `${width}px`);
     this.document.documentElement.style.setProperty("--sine-web-panels-width", `${width}px`);
   }
 
   #finishResize() {
-    const width = Number.parseInt(
-      this.window.getComputedStyle(this.#root).getPropertyValue("--sine-web-panels-width"),
-      10
-    );
-    this.#store.width = this.#clampWidth(width);
-    this.#root.style.setProperty("--sine-web-panels-width", `${this.#store.width}px`);
-    this.document.documentElement.style.setProperty("--sine-web-panels-width", `${this.#store.width}px`);
+    const { width, shownWidth } = this.#resizeState;
     this.#resizeState = null;
+    // What is shown may be the saved width clamped to a narrow window, so it is
+    // saved only when the drag changed it: a click on the grip must not
+    // overwrite the width chosen in a wider one.
+    if (width !== shownWidth) {
+      this.#store.width = this.#clampWidth(width);
+    }
+    this.#syncDisplayWidth();
     this.#ignoreOutsideClicksUntil = this.window.performance.now() + 250;
     this.window.requestAnimationFrame(() => {
       this.window.requestAnimationFrame(() => {
         this.#root?.removeAttribute("resizing");
       });
     });
+  }
+
+  // The drag ended without a release to accept it: back to the saved width.
+  #cancelResize() {
+    if (!this.#resizeState) {
+      return;
+    }
+    this.#resizeState = null;
+    this.#root.removeAttribute("resizing");
+    this.#setResizeHover(false);
+    this.#syncDisplayWidth();
   }
 
   #clampWidth(width) {
@@ -2256,7 +2322,7 @@ export class SineWebPanels {
       this.#activeId &&
       this.window.performance.now() >= this.#ignoreOutsideClicksUntil &&
       !event.target.closest(`#${ROOT_ID}`) &&
-      !this.#isPointInsideActivePanel(event.clientX, event.clientY)
+      !this.#isPointInsideActivePanel(this.#windowX(event), this.#windowY(event))
     ) {
       this.#closePanel();
     }
