@@ -53,6 +53,15 @@
   );
 }
 
+/* A collapsed rail reserves no strip of the page, so the panel starts further
+   in by that strip (rail plus one gap, 42px: the offset goes from 6px to 48px),
+   whether or not the rail is peeking: the panel lands where it would beside a
+   docked rail, and peeking does not slide the rail over it. The script takes
+   the same 42px off the maximum width. */
+:root[sine-web-panels-rail-collapsed] {
+  --sine-web-panels-panel-offset: var(--sine-web-panels-visible-rail-size);
+}
+
 #sine-web-panels-root {
   --sine-web-panels-rail-size: 36px;
   --sine-web-panels-button-size: 32px;
@@ -234,9 +243,16 @@ tab[sine-web-panel-tab="true"] {
   /* Peeked, the rail floats over the page rather than over chrome, so it needs
      a surface of its own. Opaque, not translucent: the mod refuses blur
      everywhere else, and a see-through rail over arbitrary content is a
-     coin toss on legibility. */
+     coin toss on legibility.
+     Not mixed from --zen-main-browser-background: measured 2026-12-23 (Zen
+     1.22.1b and 1.27.1b), a gradient there makes the color-mix() invalid and
+     the rail transparent, a translucent colour leaves it see-through. */
   border-radius: var(--sine-web-panels-radius);
-  background: var(--sine-web-panels-panel-base);
+  background: var(--sine-web-panels-opaque-surface);
+  /* The surface follows the system's light/dark, Zen's toolbar colours follow
+     the window's: take both sides of the contrast from the same one. */
+  color: var(--sine-web-panels-panel-color);
+  --toolbarbutton-icon-fill: var(--sine-web-panels-panel-color);
   box-shadow: var(--sine-web-panels-shadow);
 }
 
@@ -514,7 +530,13 @@ tab[sine-web-panel-tab="true"] {
 
 .browserSidebarContainer.sine-web-panels-overlay .browserContainer {
   box-sizing: border-box;
-  position: fixed !important;
+  /* Absolute, not fixed: it resolves against its own .browserSidebarContainer
+     (absolute in Zen), which lies inside the content area the rail's margin
+     narrows. What a fixed box resolves against depended on Zen: measured
+     2026-12-23, 1.22.1b has `translate: 0px` on #tabbrowser-tabbox, which
+     contained it; 1.27.1b does not, so the panel resolved against the window
+     and covered the rail. */
+  position: absolute !important;
   inset-block: var(--sine-web-panels-gap) !important;
   width: max(var(--sine-web-panels-min-width), var(--sine-web-panels-width)) !important;
   min-width: var(--sine-web-panels-min-width) !important;

@@ -116,6 +116,197 @@ test("collapsing hands the reserved strip back and puts the hover edge up", () =
   assert.ok(app.browser.style.getPropertyValue("--sine-web-panels-reserved-inline-size"));
 });
 
+test("a collapsed rail still says which side panels open on", () => {
+  // The regression: collapsing dropped the attribute the panel, its buttons,
+  // the resizer and the finder are anchored by, so a panel opened from the
+  // peeked rail had no side at all.
+  const app = mount();
+  const documentRoot = app.document.documentElement;
+  assert.equal(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"), false);
+
+  app.el("toggle").dispatch("click");
+  assert.equal(documentRoot.getAttribute("sine-web-panels-side"), "right");
+  assert.ok(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"), "the panel makes room itself");
+
+  app.setRootAttribute("zen-right-side", "true");
+  assert.equal(documentRoot.getAttribute("sine-web-panels-side"), "left", "it follows a side switch");
+  assert.equal(app.appContent.style.has("margin-inline-start"), false, "and still reserves nothing");
+
+  app.setRootAttribute("inDOMFullscreen", "true");
+  assert.equal(documentRoot.getAttribute("sine-web-panels-side"), null, "fullscreen releases all of it");
+  assert.equal(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"), false);
+  app.setRootAttribute("inDOMFullscreen", null);
+  assert.equal(documentRoot.getAttribute("sine-web-panels-side"), "left");
+  assert.ok(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"));
+
+  app.el("toggle").dispatch("click");
+  assert.equal(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"), false);
+  assert.ok(app.appContent.style.has("margin-inline-start"), "docked, the margin does the work again");
+
+  app.el("toggle").dispatch("click");
+  app.controller.destroy();
+  assert.equal(documentRoot.getAttribute("sine-web-panels-side"), null, "unloading leaves nothing behind");
+  assert.equal(documentRoot.hasAttribute("sine-web-panels-rail-collapsed"), false);
+});
+
+const displayWidth = app =>
+  Number.parseInt(app.document.documentElement.style.getPropertyValue("--sine-web-panels-width"), 10);
+
+const pageRect = (width, left = 0) => ({ top: 0, left, width, height: 900 });
+
+// A panel open with a saved width no page allows, so it shows the maximum.
+function mountWithWidePanel(viewportWidth = 1600) {
+  const app = mount({
+    prefs: {
+      [PREFS.width]: "5000",
+      [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://mail.example/" }]),
+    },
+    viewportWidth,
+  });
+  app.addTab({ url: "https://plane.example/", select: true });
+  const toggle = () => app.root().querySelector('[data-item-id="panel-1"]').dispatch("click");
+  toggle();
+  app.layout();
+  assert.equal(app.root().getAttribute("open"), "true");
+  return { app, toggle };
+}
+
+for (const side of ["right", "left"]) {
+  test(`a wide panel gets the same maximum beside a ${side} rail, collapsed or docked`, () => {
+    // Collapsed, the content container is wider by the rail's strip, but the
+    // panel starts past that strip. Off by it, the controls cover Zen's sidebar.
+    const { app, toggle } = mountWithWidePanel();
+    if (side === "left") app.setRootAttribute("zen-right-side", "true");
+    const strip = Number.parseInt(app.browser.style.getPropertyValue("--sine-web-panels-reserved-inline-size"), 10);
+    assert.ok(strip > 0);
+    // The fake lays nothing out: play the margin's effect on the container.
+    app.appContent.rect = pageRect(1600 - strip, side === "left" ? strip : 0);
+    app.layout();
+    const docked = displayWidth(app);
+
+    app.appContent.rect = pageRect(1600);
+    app.el("toggle").dispatch("click"); // Closes the panel.
+    toggle();
+    assert.equal(displayWidth(app), docked, "from the moment it opens");
+    app.layout();
+    assert.equal(displayWidth(app), docked);
+
+    // Expanding leaves the panel open and gives the strip back to the margin.
+    app.el("toggle").dispatch("click");
+    app.appContent.rect = pageRect(1600 - strip, side === "left" ? strip : 0);
+    app.layout();
+    assert.equal(displayWidth(app), docked);
+  });
+}
+
+test("an open panel follows the page's settled size, with no resize event to announce it", () => {
+  // Zen lays its sidebar out over several frames (compact mode, fullscreen), so
+  // the last word is the page's own size, not any event.
+  const { app } = mountWithWidePanel();
+  const before = displayWidth(app);
+
+  app.appContent.rect = pageRect(1200, 400);
+  app.layout();
+  const narrow = displayWidth(app);
+  assert.ok(narrow < before);
+  app.appContent.rect = pageRect(1600);
+  app.layout();
+  assert.equal(displayWidth(app), before);
+});
+
+test("the panel's width follows the size the observer reports last, not one the page had in between", () => {
+  const { app } = mountWithWidePanel();
+  const before = displayWidth(app);
+
+  // The page is the same in both frames, so its size alone reports nothing.
+  app.appContent.rect = pageRect(1560);
+  app.document.dispatch("resize");
+  app.appContent.rect = pageRect(1600);
+  assert.equal(app.layout(), 1, "a resize asks for a measurement at the next frame");
+  assert.equal(displayWidth(app), before);
+
+  // Fullscreen closes the panel and opens it again as it ends.
+  app.setRootAttribute("inDOMFullscreen", "true");
+  app.appContent.rect = pageRect(1560);
+  app.document.dispatch("resize");
+  app.setRootAttribute("inDOMFullscreen", null);
+  app.document.dispatch("resize");
+  app.appContent.rect = pageRect(1600);
+  app.layout();
+  assert.equal(displayWidth(app), before);
+});
+
+test("a video fullscreened inside the panel leaves the panel's width as it was", () => {
+  const { app } = mountWithWidePanel(1200);
+  const before = displayWidth(app);
+
+  app.document.fullscreenElement = app.window.gBrowser.selectedTab.linkedBrowser;
+  app.setRootAttribute("inDOMFullscreen", "true");
+  app.window.innerWidth = 1600;
+  app.appContent.rect = pageRect(1600);
+  app.document.dispatch("resize");
+  app.layout();
+  assert.equal(app.root().getAttribute("open"), "true", "the panel stays, over the whole window");
+  assert.equal(displayWidth(app), before, "whose size is not the page's");
+
+  app.document.fullscreenElement = null;
+  app.setRootAttribute("inDOMFullscreen", null);
+  assert.equal(displayWidth(app), before, "right even before the next frame");
+  assert.equal(app.layout(), 1, "and measured again there, whatever size it has");
+});
+
+test("the page is watched only while a panel is open, and only acted on when it changes", () => {
+  const { app, toggle } = mountWithWidePanel();
+  assert.equal(app.layout(), 0, "the panel's own width does not come back as a report");
+
+  toggle();
+  app.advance(90);
+  const closed = displayWidth(app);
+  app.appContent.rect = pageRect(1200);
+  assert.equal(app.layout(), 0, "closed: nothing is watched");
+  assert.equal(displayWidth(app), closed);
+
+  toggle();
+  assert.ok(displayWidth(app) < closed, "opening measures the page as it is now");
+  assert.equal(app.layout(), 1);
+  app.controller.destroy();
+  app.appContent.rect = pageRect(1000);
+  assert.equal(app.layout(), 0, "nor after unloading");
+});
+
+test("a page that changes size does not take the edge from a drag in progress", () => {
+  const { app } = mountWithWidePanel();
+  const shown = displayWidth(app);
+  const browser = app.window.gBrowser.selectedTab.linkedBrowser;
+  browser.rect = { top: 0, left: 1580 - shown, width: shown, height: 900 };
+  browser.closest(".browserContainer").rect = browser.rect;
+  const send = (type, dx) =>
+    app.document.dispatch(type, { button: 0, clientX: browser.rect.left - 4 + dx, clientY: 300 });
+
+  send("pointerdown", 0);
+  send("pointermove", 500);
+  assert.equal(displayWidth(app), shown - 500);
+  app.appContent.rect = pageRect(1500);
+  app.layout();
+  assert.equal(displayWidth(app), shown - 500);
+  send("pointerup", 500);
+  assert.equal(app.prefs.getStringPref(PREFS.width), String(shown - 500));
+});
+
+test("re-enabling the mod brings the saved width back, clamped", () => {
+  // Disabling takes the property off the document root; without it the panel
+  // opens at the stylesheet's default.
+  const { app, toggle } = mountWithWidePanel(1200);
+  const before = displayWidth(app);
+  assert.ok(before > 420 && before < 1200);
+
+  app.prefs.setBoolPref(PREFS.enabled, false);
+  assert.ok(Number.isNaN(displayWidth(app)), "disabled, nothing is left on the document root");
+  app.prefs.setBoolPref(PREFS.enabled, true);
+  toggle();
+  assert.equal(displayWidth(app), before, "from the moment it opens");
+});
+
 test("collapsing is remembered for the next window, not broadcast to this one", () => {
   const app = mount();
 
