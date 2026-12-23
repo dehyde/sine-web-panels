@@ -4,7 +4,9 @@ Web Panels is a Sine mod that adds a temporary web-app panel rail to Zen Browser
 
 The saved Zen Browser implementation is only a reference. This repository is a standalone Sine mod using `theme.json`, a direct chrome stylesheet, and userChromeJS modules.
 
-Version `0.4.0` is Zen-only. It uses Zen-managed hidden tabs and Zen browser container overlay behavior so panel pages run through normal `gBrowser`/`linkedBrowser` plumbing. That is intentional: it should let browser extensions interact with panel pages the same way they interact with normal tabs.
+Version `0.5.0` is Zen-only. It uses Zen-managed hidden tabs and Zen browser container overlay behavior so panel pages run through normal `gBrowser`/`linkedBrowser` plumbing. That is intentional: it should let browser extensions interact with panel pages the same way they interact with normal tabs.
+
+Most of this mod's code is written with AI and reviewed in separate AI passes (`"ai": "yes"` in `theme.json`). [SECURITY.md](SECURITY.md) describes how it is built and what it does not protect against.
 
 ![Web Panels preview](assets/preview.svg)
 
