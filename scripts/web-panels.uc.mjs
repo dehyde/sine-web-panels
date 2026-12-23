@@ -6,7 +6,9 @@ import {
   SEPARATOR_TYPE,
   WebPanelsStore,
   clampWebPanelWidth,
+  isPrivateWindow,
   loadPrincipalFor,
+  looksLikeSignIn,
   prettyPanelName,
   sameOrigin,
   normalizeWebPanelUrl,
@@ -179,16 +181,9 @@ function searchService() {
   }
 }
 
-function fallbackFaviconUrl(panelUrl) {
-  try {
-    return new URL("/favicon.ico", panelUrl).href;
-  } catch {
-    return "";
-  }
-}
-
 export class SineWebPanels {
-  #store = new WebPanelsStore();
+  #store;
+  #privateWindow;
   #root;
   #rail;
   #list;
@@ -260,6 +255,8 @@ export class SineWebPanels {
   constructor(windowRef) {
     this.window = windowRef;
     this.document = windowRef.document;
+    this.#privateWindow = isPrivateWindow(windowRef);
+    this.#store = new WebPanelsStore({ privateWindow: this.#privateWindow });
   }
 
   init() {
@@ -548,6 +545,12 @@ export class SineWebPanels {
       }
     }
     this.#render();
+    // An empty list may be a broken pref about to be put right (about:config, an
+    // import), and scrubbing against it would erase every remembered URL. Left to
+    // the next startup.
+    if (this.#items.length) {
+      this.#store.scrubUrls(this.#items);
+    }
     if (this.#finder && !this.#finder.hidden) {
       this.#renderFinder();
     }
@@ -1485,12 +1488,18 @@ export class SineWebPanels {
     button.append(this.#el("span", { class: "sine-web-panels-badge" }, badge));
   }
 
+  // Never a site's own /favicon.ico: an <img> here loads with the chrome
+  // document's principal and is decoded in the parent process. page-icon:
+  // answers with Firefox's default icon when it has none for the page (no
+  // request reached the site's server, measured on Zen 1.27.1b).
   #setFaviconSource(icon, panelUrl, tabIcon = "") {
-    const fallbackUrl = fallbackFaviconUrl(panelUrl);
-    icon.src = tabIcon || `page-icon:${panelUrl}`;
+    const storedIcon = `page-icon:${panelUrl}`;
+    let storedTried = !tabIcon;
+    icon.src = tabIcon || storedIcon;
     icon.addEventListener("error", () => {
-      if (fallbackUrl && icon.src !== fallbackUrl) {
-        icon.src = fallbackUrl;
+      if (!storedTried) {
+        storedTried = true;
+        icon.src = storedIcon;
         return;
       }
 
@@ -1574,7 +1583,8 @@ export class SineWebPanels {
   // session are included); tabs come from gBrowser, minus the hidden tabs the
   // mod owns.
   #finderGroups() {
-    const query = (this.#finderInput?.value ?? "").trim().toLowerCase();
+    const typed = (this.#finderInput?.value ?? "").trim();
+    const query = typed.toLowerCase();
     const hit = (...fields) =>
       !query || fields.some(f => (f ?? "").toLowerCase().includes(query));
 
@@ -1645,7 +1655,7 @@ export class SineWebPanels {
         id: "open",
         title: "Open",
         icon: "＋",
-        entries: [{ kind: "open", query, label: this.#openLabel(query) }],
+        entries: [{ kind: "open", query: typed, label: this.#openLabel(typed) }],
       });
     }
 
@@ -1695,7 +1705,12 @@ export class SineWebPanels {
   }
 
   #openLabel(query) {
-    return normalizeWebPanelUrl(query) ? `Open ${query}` : `Search for “${query}”`;
+    if (normalizeWebPanelUrl(query)) {
+      return `Open ${query}`;
+    }
+    return looksLikeSignIn(query)
+      ? "Not searched: this looks like a user name and password"
+      : `Search for “${query}”`;
   }
 
   #finderEntries() {
@@ -2377,7 +2392,7 @@ export class SineWebPanels {
       const browser = this.#activePanelBrowser();
       if (browser && event.target === browser) {
         // Typed into the panel's page: the page may be closing its own
-        // preview with it. Wait for the escape actor's verdict.
+        // preview with it. Wait for the escape frame script's verdict.
         this.#escapeTimer ??= this.window.setTimeout(() => {
           this.#escapeTimer = null;
           this.#closePanel();
@@ -2623,9 +2638,18 @@ export class SineWebPanels {
   // openTrustedLinkIn when BrowserSearch.searchURL was missing — a system
   // principal load of whatever was typed. The default engine builds the URL;
   // anything that does not come back as http(s) is dropped by #openInNewTab.
+  //
+  // A private window asks for the private default engine, as Firefox's address
+  // bar does; without a separate one Firefox answers with the normal default.
   async #searchInNewTab(query) {
+    if (looksLikeSignIn(query)) {
+      return;
+    }
     try {
-      const engine = await searchService()?.getDefault();
+      const service = searchService();
+      const engine = await (this.#privateWindow && service?.getDefaultPrivate
+        ? service.getDefaultPrivate()
+        : service?.getDefault());
       const url = engine?.getSubmission(query)?.uri?.spec;
       if (url) {
         this.#openInNewTab(url);

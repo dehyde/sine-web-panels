@@ -36,7 +36,9 @@ function mount(options = {}) {
     prefs: { [PREFS.enabled]: true, ...options.prefs },
     sharedPrefs: options.sharedPrefs,
     viewportWidth: options.viewportWidth,
+    privateWindow: options.privateWindow,
   });
+  options.prepare?.(harness.window);
   const controller = new SineWebPanels(harness.window);
   controller.init();
 
@@ -1646,4 +1648,278 @@ test("Edit shows the URL and the name together, and saves both", () => {
   const [saved] = items(app);
   assert.equal(saved.name, "Personal");
   assert.equal(saved.url, "https://mail.example/u/1/");
+});
+
+// --------------------------------------------------------------------------
+// Private windows. Where a panel went in one is remembered in that window's
+// memory, not in prefs, and what normal windows remembered is not used there.
+// Saving a panel is different: asked for, it goes to the shared list.
+// --------------------------------------------------------------------------
+
+const MAIL_PREFS = {
+  [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://mail.example/" }]),
+};
+
+function windowOn(options) {
+  const app = mount(options);
+  app.addTab({ url: "https://plane.example/", select: true });
+  return app;
+}
+
+// Opens the panel (it must be closed) and returns the address it opened on.
+function openMail(app) {
+  railButton(app, "panel-1").dispatch("click");
+  return app.window.gBrowser.selectedTab.linkedBrowser.currentURI.spec;
+}
+
+function browseTo(app, spec) {
+  const browser = app.window.gBrowser.selectedTab.linkedBrowser;
+  browser.currentURI.spec = spec;
+  progress(app, browser).commit();
+}
+
+function menuItem(app, label) {
+  railButton(app, "panel-1").dispatch("contextmenu");
+  [...app.document.querySelectorAll(".sine-web-panels-menu-item")]
+    .find(button => button.textContent === label)
+    .dispatch("click");
+}
+
+test("browsing in a private window's panel writes no address to prefs, and a normal window does not open there", () => {
+  const normal = windowOn({ prefs: MAIL_PREFS });
+  const secret = windowOn({ sharedPrefs: normal.prefs, privateWindow: true });
+  openMail(secret);
+  browseTo(secret, "https://mail.example/secret/thread");
+
+  assert.equal(prefsAtRest(normal).includes("secret"), false);
+  assert.equal(openMail(normal), "https://mail.example/");
+});
+
+test("a private window does not open a panel where a normal window left it", () => {
+  const normal = windowOn({ prefs: MAIL_PREFS });
+  openMail(normal);
+  browseTo(normal, "https://mail.example/inbox");
+  assert.deepEqual(lastUrls(normal), { "panel-1": "https://mail.example/inbox" }, "normal windows still remember");
+
+  const secret = windowOn({ sharedPrefs: normal.prefs, privateWindow: true });
+  assert.equal(openMail(secret), "https://mail.example/");
+});
+
+test("a private window remembers in memory: unloading the panel keeps its place, Home and a new window drop it", () => {
+  const stored = { ...MAIL_PREFS, [URLS_PREF]: JSON.stringify({ "panel-1": "https://mail.example/inbox" }) };
+  const secret = windowOn({ prefs: stored, privateWindow: true });
+  openMail(secret);
+  browseTo(secret, "https://mail.example/secret");
+  menuItem(secret, "Unload Web Panel");
+  assert.equal(openMail(secret), "https://mail.example/secret");
+
+  secret.window.gBrowser.selectedTab.linkedBrowser.loadURI = () => {};
+  menuItem(secret, "Home (reset)");
+  menuItem(secret, "Unload Web Panel");
+  assert.equal(openMail(secret), "https://mail.example/");
+
+  browseTo(secret, "https://mail.example/secret");
+  assert.equal(openMail(windowOn({ sharedPrefs: secret.prefs, privateWindow: true })), "https://mail.example/");
+  assert.deepEqual(lastUrls(secret), { "panel-1": "https://mail.example/inbox" }, "the stored entry is untouched");
+});
+
+test("a private window's startup leaves the remembered URLs in prefs as they are", () => {
+  const raw = JSON.stringify({ "panel-1": "https://mail.example/inbox", "panel-gone": "https://old.example/x" });
+  const secret = windowOn({ prefs: { ...MAIL_PREFS, [URLS_PREF]: raw }, privateWindow: true });
+
+  assert.equal(secret.prefs.getStringPref(URLS_PREF), raw);
+});
+
+test("without PrivateBrowsingUtils nothing is remembered on disk", () => {
+  const app = windowOn({ prefs: MAIL_PREFS, prepare: window => delete window.PrivateBrowsingUtils });
+  openMail(app);
+  browseTo(app, "https://mail.example/inbox");
+
+  assert.deepEqual(lastUrls(app), {});
+});
+
+test("a page title seen in a private window stays in that window", () => {
+  const normal = windowOn({ prefs: MAIL_PREFS });
+  const secret = windowOn({ sharedPrefs: normal.prefs, privateWindow: true });
+  openMail(secret);
+  const tab = secret.window.gBrowser.selectedTab;
+  tab.label = "(3) Secret - Gmail";
+  tab.setAttribute("label", tab.label);
+  secret.window.gBrowser.tabContainer.dispatch("TabAttrModified", { target: tab });
+
+  assert.equal(prefsAtRest(normal).includes("Gmail"), false);
+  assert.equal(railButton(secret, "panel-1").getAttribute("unread-count"), "3");
+  assert.equal(railButton(normal, "panel-1").getAttribute("unread-count"), null);
+  assert.equal(railButton(normal, "panel-1").title, "mail.example");
+});
+
+const TWO_PANELS = {
+  [PREFS.items]: JSON.stringify([
+    { type: "panel", id: "panel-1", url: "https://mail.example/" },
+    { type: "panel", id: "panel-2", url: "https://chat.example/" },
+  ]),
+};
+
+test("a panel list that is invalid for a moment does not erase the remembered URLs", () => {
+  const app = windowOn({ prefs: TWO_PANELS });
+  openMail(app);
+  browseTo(app, "https://mail.example/inbox");
+
+  for (const broken of ["[{bad", "[]"]) {
+    app.prefs.setStringPref(PREFS.items, broken);
+    app.prefs.setStringPref(PREFS.items, TWO_PANELS[PREFS.items]);
+    assert.deepEqual(lastUrls(app), { "panel-1": "https://mail.example/inbox" }, broken);
+  }
+});
+
+test("deleting one of several panels in a private window clears its remembered URL if a normal window is open", () => {
+  const normal = windowOn({ prefs: TWO_PANELS });
+  openMail(normal);
+  browseTo(normal, "https://mail.example/inbox");
+  const secret = windowOn({ sharedPrefs: normal.prefs, privateWindow: true });
+
+  menuItem(secret, "Delete Web Panel");
+
+  assert.deepEqual(lastUrls(normal), {});
+});
+
+test("Set current page as home in a private window saves that page, being asked to", () => {
+  const secret = windowOn({ prefs: MAIL_PREFS, privateWindow: true });
+  openMail(secret);
+  browseTo(secret, "https://mail.example/u/1/");
+
+  menuItem(secret, "Set current page as home");
+
+  assert.equal(items(secret)[0].url, "https://mail.example/u/1/");
+  assert.deepEqual(lastUrls(secret), {});
+});
+
+// --------------------------------------------------------------------------
+// The finder's "Open …" / "Search for …" row.
+// --------------------------------------------------------------------------
+
+// Types into the finder, presses Enter; resolves to the row's label, what was
+// opened (as "where url private-id") and what each search engine was sent.
+async function finderEnter(app, text) {
+  const opened = [];
+  const sent = [];
+  app.window.openWebLinkIn = (url, where, { triggeringPrincipal }) =>
+    opened.push(`${where} ${url} ${triggeringPrincipal.originAttributes.privateBrowsingId ?? 0}`);
+  const engine = name => async () => ({
+    getSubmission: query => {
+      sent.push(`${name}: ${query}`);
+      return { uri: { spec: "https://search.example/" } };
+    },
+  });
+  const previous = globalThis.Services.search;
+  globalThis.Services.search = { getDefault: engine("default"), getDefaultPrivate: engine("private") };
+  try {
+    app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+    const input = app.document.querySelector("#sine-web-panels-finder input");
+    input.value = text;
+    input.dispatch("input");
+    const label = app.document.querySelector(".sine-web-panels-finder-open .sine-web-panels-finder-label").textContent;
+    app.document.getElementById("sine-web-panels-finder").dispatch("keydown", { key: "Enter" });
+    await new Promise(resolve => setImmediate(resolve));
+    return { label, opened, sent };
+  } finally {
+    globalThis.Services.search = previous;
+  }
+}
+
+test("host:port and user:password@host typed in the finder open; the search engine gets neither", async () => {
+  const app = windowOn({ prefs: MAIL_PREFS });
+  for (const [text, url] of [
+    ["localhost:8080/admin", "http://localhost:8080/admin"],
+    ["intranet:8443", "http://intranet:8443/"],
+    ["user:hunter2@box.example", "https://box.example/"],
+  ]) {
+    assert.deepEqual(await finderEnter(app, text), { label: `Open ${text}`, opened: [`tab ${url} 0`], sent: [] });
+  }
+});
+
+test("a sign-in that cannot be opened is not searched either, and the row says so", async () => {
+  const app = windowOn({ prefs: MAIL_PREFS });
+  for (const text of ["ftp://bob@example.com:hunter2@ftp.host/", "bob@example.com:hunter2@bad host", "user:hunter2@bad host", "user:hun ter2@box.example", "ftp://user:hunter2@box.example/"]) {
+    const { label, opened, sent } = await finderEnter(app, text);
+    assert.deepEqual([opened, sent], [[], []], text);
+    assert.match(label, /^Not searched/);
+  }
+});
+
+test("the finder opens, labels and searches what was typed, capitals included", async () => {
+  const app = windowOn({ prefs: MAIL_PREFS });
+  assert.deepEqual(await finderEnter(app, "  localhost:8080/Admin?Id=Ab "), {
+    label: "Open localhost:8080/Admin?Id=Ab",
+    opened: ["tab http://localhost:8080/Admin?Id=Ab 0"],
+    sent: [],
+  });
+  const search = await finderEnter(app, "Who Is Ada");
+  assert.deepEqual([search.label, search.sent], ["Search for “Who Is Ada”", ["default: Who Is Ada"]]);
+});
+
+test("the finder still matches panels whatever the case", () => {
+  const app = windowOn({ prefs: MAIL_PREFS });
+  app.document.dispatch("keydown", keydown("KeyP", { ctrlKey: true, altKey: true }));
+  const input = app.document.querySelector("#sine-web-panels-finder input");
+  input.value = "MAIL.Example";
+  input.dispatch("input");
+  assert.equal(app.document.querySelectorAll(".sine-web-panels-finder-panel").length, 1);
+});
+
+test("ordinary text with a colon is still a search", async () => {
+  const app = windowOn({ prefs: MAIL_PREFS });
+  for (const text of ["note: buy milk", "error: foo", "javascript:1", "site:medium.com/@bob"]) {
+    const { label, sent } = await finderEnter(app, text);
+    assert.deepEqual(sent, [`default: ${text}`]);
+    assert.equal(label, `Search for “${text}”`);
+  }
+});
+
+test("the finder in a private window asks the private engine, and its own window to open the result as private", async () => {
+  const normal = windowOn({ prefs: MAIL_PREFS });
+  const secret = windowOn({ sharedPrefs: normal.prefs, privateWindow: true });
+  normal.window.openWebLinkIn = () => assert.fail("opened through the normal window");
+
+  const { opened, sent } = await finderEnter(secret, "buy milk");
+  assert.deepEqual(sent, ["private: buy milk"]);
+  assert.deepEqual(opened, ["tab https://search.example/ 1"]);
+});
+
+test("a panel saved from user:password@host is stored without the sign-in", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+
+  editPanel(app, "panel-1", "user:hunter2@box.example/x");
+
+  assert.equal(items(app)[0].url, "https://box.example/x");
+  assert.equal(prefsAtRest(app).includes("hunter2"), false);
+});
+
+test("a rail icon that fails never asks the panel's site for one", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  const icon = railButton(app, "panel-1").querySelector(".sine-web-panels-favicon");
+  const sources = [icon.src];
+  for (let i = 0; i < 3; i += 1) {
+    icon.dispatch("error");
+    sources.push(icon.src ?? "");
+  }
+  assert.equal(sources.some(src => /^https?:/.test(src)), false, sources.join(" "));
+  assert.equal(icon.getAttribute("fallback"), "true");
+});
+
+test("a tab icon that fails gives way to the icon Firefox has stored", () => {
+  const { app } = mountWithPanels(["https://mail.example/"]);
+  const id = "panel-1";
+  railButton(app, id).dispatch("click");
+  app.window.gBrowser.selectedTab.setAttribute("image", "data:image/png;base64,broken");
+  app.window.gBrowser.tabContainer.dispatch("TabAttrModified", {
+    target: app.window.gBrowser.selectedTab,
+    detail: { changed: ["image"] },
+  });
+  const icon = railButton(app, id).querySelector(".sine-web-panels-favicon");
+  assert.equal(icon.src, "data:image/png;base64,broken");
+  icon.dispatch("error");
+  assert.equal(icon.src, "page-icon:https://mail.example/");
+  icon.dispatch("error");
+  assert.equal(icon.getAttribute("fallback"), "true");
 });

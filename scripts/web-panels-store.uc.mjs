@@ -190,13 +190,49 @@ function generateId(prefix = "item") {
   return `${prefix}-${Date.now()}-${Math.round(Math.random() * 100000)}`;
 }
 
+// Schemes that are never a web page, even when what follows reads as a port or
+// a sign-in ("javascript:1", "mailto:bob@example.com"). Any other scheme needs
+// no entry: it is refused unless the text is host:port or user:password@host.
+const NON_WEB_SCHEMES = new Set([
+  "about", "blob", "chrome", "data", "file", "jar", "javascript", "mailto", "moz-extension",
+  "moz-icon", "page-icon", "resource", "sip", "sips", "sms", "tel", "view-source", "xmpp",
+]);
+
+// A host and port typed without a scheme. Firefox's address bar assumes http://
+// for these (URIFixup.sys.mjs, read in Firefox 162), so this does too. The
+// pattern is its possiblyHostPortRegex, which tells "localhost:8080/admin" from
+// a scheme, with two differences: names may hold an underscore, and no spaces
+// after the port, so "ratio:16/9 screens" stays a search.
+const HOST_AND_PORT = /^[\w-]+(?:\.[\w-]+)*:\d{1,5}(?:[/?#]\S*)?$/;
+// Port 443 is the exception: plain http to the https port gets no page.
+const HTTPS_PORT = /^[^:/?#]+:443(?:[/?#]|$)/;
+
+// The "user:password@" in front of a host, up to the last @ before the path.
+const SIGN_IN_PREFIX = /^[^\s:@/?#\\]+:[^\s/?#\\]+@(?=[^\s@/?#\\])/;
+
 export function normalizeWebPanelUrl(rawUrl) {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) {
     return null;
   }
 
-  const candidate = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let candidate = trimmed;
+  const scheme = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmed)?.[1].toLowerCase();
+  if (!scheme) {
+    candidate = `${HOST_AND_PORT.test(trimmed) && !HTTPS_PORT.test(trimmed) ? "http" : "https"}://${trimmed}`;
+  } else if (scheme !== "http" && scheme !== "https") {
+    if (NON_WEB_SCHEMES.has(scheme)) {
+      return null;
+    }
+    const signIn = SIGN_IN_PREFIX.exec(trimmed);
+    if (signIn) {
+      return normalizeWebPanelUrl(trimmed.slice(signIn[0].length));
+    }
+    if (!HOST_AND_PORT.test(trimmed)) {
+      return null;
+    }
+    candidate = `${HTTPS_PORT.test(trimmed) ? "https" : "http"}://${trimmed}`;
+  }
   try {
     const url = new URL(candidate);
     if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -212,11 +248,52 @@ export function normalizeWebPanelUrl(rawUrl) {
   }
 }
 
+// For text that is not a URL and would otherwise go to a search engine: does it
+// look like it holds a user:password@host? A guess that leans towards yes,
+// because a search not made costs less than a password sent. The user name may
+// be an email address. The first pattern finds a sign-in without spaces anywhere
+// in the text; the second allows spaces in the password, but only for the first
+// colon and when the text ends with the host and its path. Not recognised: a
+// space right after the colon, which reads as prose ("note: mail bob@example.com").
+const SIGN_IN_ANYWHERE = /(?:^|[\s/])[^\s:/]*:(?!\/\/)\S+@\S/;
+const SIGN_IN_WITH_SPACES = /^(?:[a-z][a-z\d+.-]*:\/\/)?[^:/]*:(?!\/\/)\S.*@[^\s@/?#]+(?:[/?#].*)?$/i;
+// "site:medium.com/@bob" is a search operator, not a user called "site".
+const SITE_OPERATOR = /(^|[\s"(-])site:[a-z\d-]+(?:\.[a-z\d-]+)+(?=[\s/]|$)/gi;
+// The patterns are quadratic (measured in node: 2.6 s for 100,000 characters, 1.5 ms for
+// 2,048), so longer text with an @ is taken for a sign-in unread.
+const SIGN_IN_MAX_LENGTH = 2048;
+
+export function looksLikeSignIn(text) {
+  let value = String(text ?? "");
+  if (!value.includes("@")) {
+    return false;
+  }
+  if (value.length > SIGN_IN_MAX_LENGTH) {
+    return true;
+  }
+  value = value.replace(SITE_OPERATOR, "$1").trim();
+  return SIGN_IN_ANYWHERE.test(value) || SIGN_IN_WITH_SPACES.test(value);
+}
+
 export function sameOrigin(a, b) {
   try {
     return new URL(a).origin === new URL(b).origin;
   } catch {
     return false;
+  }
+}
+
+// Whether this window must keep the locations it remembers out of prefs (what
+// the user saves on purpose still goes there). PrivateBrowsingUtils is a
+// global of browser.xhtml (browser.js and utilityOverlay.js define it; read in
+// Firefox 162). If it is missing or throws the answer is yes: not remembering a
+// location is the harmless mistake.
+export function isPrivateWindow(chromeWindow) {
+  try {
+    const utils = chromeWindow.PrivateBrowsingUtils;
+    return utils.isWindowPrivate(chromeWindow) !== false || utils.permanentPrivateBrowsing === true;
+  } catch {
+    return true;
   }
 }
 
@@ -345,6 +422,16 @@ export class WebPanelsStore {
   // written to prefs; a name that must survive a restart is the user's Name.
   #sessionTitles = new Map();
 
+  // A private window's remembered locations, for the life of the window; null
+  // in a normal window, which keeps them in prefs.
+  #privateUrls = null;
+
+  constructor({ privateWindow = true } = {}) {
+    if (privateWindow) {
+      this.#privateUrls = {};
+    }
+  }
+
   get enabled() {
     return Services.prefs.getBoolPref(PREFS.enabled, true);
   }
@@ -407,7 +494,13 @@ export class WebPanelsStore {
   // pref from `items`: items is user configuration (order, titles, home urls),
   // and folding volatile navigation state into it would rewrite the whole rail
   // on every page change.
+  //
+  // The only two places that touch that pref, so a private window neither reads
+  // nor writes it, whatever calls them.
   get lastUrls() {
+    if (this.#privateUrls) {
+      return this.#privateUrls;
+    }
     try {
       const parsed = JSON.parse(readStringPref(PREFS.lastUrls, "{}"));
       return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
@@ -417,6 +510,10 @@ export class WebPanelsStore {
   }
 
   set lastUrls(value) {
+    if (this.#privateUrls) {
+      this.#privateUrls = value ?? {};
+      return;
+    }
     setStringPref(PREFS.lastUrls, JSON.stringify(value ?? {}));
   }
 
@@ -450,8 +547,10 @@ export class WebPanelsStore {
     this.lastUrls = next;
   }
 
-  // Run at startup. Drops what older versions could leave behind: entries for
-  // panels that no longer exist or now point at another site, and userinfo.
+  // Run at startup and when the panel list changes to a non-empty one. Drops entries for panels
+  // that no longer exist or now point at another site (left by older versions,
+  // or by a private window's edit or delete, which does not touch this pref),
+  // and userinfo.
   scrubUrls(items) {
     const homes = new Map(items.filter(item => item.type === PANEL_TYPE).map(item => [item.id, item.url]));
     const stored = this.lastUrls;

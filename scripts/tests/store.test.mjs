@@ -5,6 +5,8 @@ const {
   calculateWebPanelViewportGeometry,
   clampWebPanelWidth,
   formatWebPanelUnreadCount,
+  isPrivateWindow,
+  looksLikeSignIn,
   MIN_PANEL_WIDTH,
   normalizeResizerColor,
   normalizeWebPanelUrl,
@@ -24,6 +26,178 @@ test("normalizeWebPanelUrl accepts only http and https URLs", () => {
   assert.equal(normalizeWebPanelUrl("javascript:alert(1)"), null);
   assert.equal(normalizeWebPanelUrl("about:preferences"), null);
   assert.equal(normalizeWebPanelUrl(""), null);
+});
+
+// These are the results from before host:port and sign-ins were understood.
+// Stored panel URLs go through the function too, so they must hold.
+test("normalizeWebPanelUrl keeps the results it had for addresses with a scheme, bare hosts and non-URLs", () => {
+  for (const [input, expected] of [
+    ["example.com", "https://example.com/"],
+    ["  example.com/a?b=c#d  ", "https://example.com/a?b=c#d"],
+    ["localhost", "https://localhost/"],
+    ["HTTPS://Example.com/A", "https://example.com/A"],
+    ["http://localhost:8080/x", "http://localhost:8080/x"],
+    ["https://example.com:8443/", "https://example.com:8443/"],
+    ["https:example.com", "https://example.com/"],
+    ["https://192.168.1.1:8080/x", "https://192.168.1.1:8080/x"],
+    ["https://my_host:8443/", "https://my_host:8443/"],
+    ["192.168.1.1", "https://192.168.1.1/"],
+    ["my_host/a", "https://my_host/a"],
+    ["[::1]:8080", "https://[::1]:8080/"],
+    ["https://user:secret@mail.example/x", "https://mail.example/x"],
+    ["bob@mail.example", "https://mail.example/"],
+    ["//example.com/a", "https://example.com/a"],
+    ["https://", null],
+    ["two words", null],
+    ["note: buy milk", null],
+    ["error: foo", null],
+    ["site:example.com", null],
+    ["foo:bar", null],
+    ["javascript:alert(1)", null],
+    ["data:text/html,x", null],
+    ["file:///etc/passwd", null],
+    ["about:config", null],
+    ["chrome://browser/content/browser.xhtml", null],
+    ["mailto:bob@example.com", null],
+    ["view-source:https://example.com/", null],
+    ["moz-extension://abc/page.html", null],
+    ["ftp://example.com/", null],
+    ["ssh://git@example.com/x", null],
+    ["   ", null],
+    [null, null],
+    [undefined, null],
+  ]) {
+    assert.equal(normalizeWebPanelUrl(input), expected, String(input));
+  }
+});
+
+test("host:port is a URL, on http as in Firefox's address bar", () => {
+  for (const [input, expected] of [
+    ["localhost:8080/admin", "http://localhost:8080/admin"],
+    ["localhost:3000", "http://localhost:3000/"],
+    ["LocalHost:3000/A?b=c:d#e", "http://localhost:3000/A?b=c:d#e"],
+    ["localhost:5173/@vite/client", "http://localhost:5173/@vite/client"],
+    ["intranet:8443", "http://intranet:8443/"],
+    ["nas.lan:5001?x=1", "http://nas.lan:5001/?x=1"],
+    ["my-host.example.com:8443/a", "http://my-host.example.com:8443/a"],
+    ["192.168.1.1:8080/x", "http://192.168.1.1:8080/x"],
+    ["127.0.0.1:3000", "http://127.0.0.1:3000/"],
+    ["my_host:8080", "http://my_host:8080/"],
+    // 443 is the https port: plain http there never gets a page.
+    ["192.168.1.1:443", "https://192.168.1.1/"],
+    ["my_host:443/a", "https://my_host/a"],
+    ["example.com:443/a", "https://example.com/a"],
+    ["example.com:4430", "http://example.com:4430/"],
+    ["localhost:8080/x:443", "http://localhost:8080/x:443"],
+  ]) {
+    assert.equal(normalizeWebPanelUrl(input), expected, input);
+  }
+});
+
+test("what only resembles host:port is not a URL", () => {
+  for (const input of [
+    "foo:99999",
+    "foo:123456",
+    "foo:80abc",
+    "ratio:16/9 screens",
+    "localhost:8080 admin",
+    "javascript:1",
+    "JavaScript:1/alert(1)",
+    "data:80/x",
+    "file:1",
+    "about:1",
+    "chrome:1",
+    "mailto:1",
+    "tel:112",
+  ]) {
+    assert.equal(normalizeWebPanelUrl(input), null, input);
+  }
+});
+
+test("user:password@host loses the sign-in and is then read as if only the rest was typed", () => {
+  for (const [input, expected] of [
+    ["user:secret@mail.example", "https://mail.example/"],
+    ["user:secret@mail.example/in?a=b#c", "https://mail.example/in?a=b#c"],
+    ["user:12345@mail.example", "https://mail.example/"],
+    ["user:secret@router:8080/x", "http://router:8080/x"],
+    ["user:secret@192.168.1.1:8080", "http://192.168.1.1:8080/"],
+    ["bob@example.com:secret@mail.example", "https://mail.example/"],
+    ["user:s:e@cr@mail.example", "https://mail.example/"],
+    ["user:secret@javascript:1", null],
+    ["javascript:secret@mail.example", null],
+    ["mailto:bob@mail.example", null],
+    ["user:pa ss@mail.example", null],
+    ["user:pa/ss@mail.example", null],
+    ["user:1\\ss@mail.example", null],
+  ]) {
+    assert.equal(normalizeWebPanelUrl(input), expected, input);
+  }
+});
+
+test("looksLikeSignIn tells these sign-ins from this prose", () => {
+  for (const text of [
+    "user:secret@mail.example",
+    "user:secret@bad host",
+    "user:pa ss@mail.example",
+    "user:pa/ss@mail.example/x",
+    "ssh root:secret@box",
+    "my login: root:secret@box now",
+    "ftp://user:secret@host/x",
+    "ftp://user:pa ss@host/x",
+    "redis://:secret@host",
+    "https://user:secret@bad host/",
+    "view-source:https://user:secret@host",
+    "javascript:secret@host",
+    "ftp://bob@example.com:secret@ftp.host/",
+    "imaps://bob@example.com:secret@mail.host",
+    "bob@example.com:secret@bad host",
+    "bob@example.com:secret@host:99999",
+    "bob@example.com:pa ss@bad.host",
+    "CORP\\bob:secret@bad host",
+    "site:example.com user:secret@host",
+    "site:example.com/user:secret@host",
+    "site:secret@host",
+  ]) {
+    assert.equal(looksLikeSignIn(text), true, text);
+  }
+  for (const text of [
+    "note: buy milk",
+    "error: foo",
+    "note: mail bob@example.com",
+    "site:example.com cats",
+    "javascript:alert(1)",
+    "foo:bar",
+    "from:@bob",
+    "see http://example.com/@bob",
+    "site:medium.com/@bob",
+    "site:github.com foo@bar.com",
+    "cats -site:example.com @bob",
+    "re: bob@example.com: hello",
+    "bob@example.com",
+    "",
+    null,
+  ]) {
+    assert.equal(looksLikeSignIn(text), false, String(text));
+  }
+});
+
+test("a very long text with an @ counts as a sign-in without being examined", () => {
+  const prose = "word ".repeat(1000);
+  assert.equal(looksLikeSignIn(`${prose}@`), true);
+  assert.equal(looksLikeSignIn(prose), false, "no @, no sign-in, whatever the length");
+});
+
+test("a window is private unless Firefox says plainly that it is not", () => {
+  const windowWith = (isWindowPrivate, permanentPrivateBrowsing = false) => ({
+    PrivateBrowsingUtils: { isWindowPrivate, permanentPrivateBrowsing },
+  });
+  assert.equal(isPrivateWindow(windowWith(() => false)), false);
+  assert.equal(isPrivateWindow(windowWith(() => true)), true);
+  assert.equal(isPrivateWindow(windowWith(() => false, true)), true, "permanent private browsing");
+  assert.equal(isPrivateWindow(windowWith(() => undefined)), true);
+  assert.equal(isPrivateWindow(windowWith(() => { throw new Error("gone"); })), true);
+  assert.equal(isPrivateWindow({}), true, "no PrivateBrowsingUtils");
+  assert.equal(isPrivateWindow(null), true);
 });
 
 test("titleFromUrl derives a readable hostname", () => {
