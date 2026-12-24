@@ -2,15 +2,14 @@
   "id": "sine-web-panels",
   "name": "Web Panels",
   "description": "Adds a Zen Browser web panel rail backed by managed hidden tabs for extension-compatible quick web app access.",
-  "author": "Tom Bar-Gal",
-  "version": "0.4.0",
+  "author": "dehyde",
+  "version": "0.5.0",
   "createdAt": "2026-06-22",
-  "updatedAt": "2026-06-25",
+  "updatedAt": "2026-12-24",
   "homepage": "https://github.com/dehyde/sine-web-panels",
   "readme": "https://raw.githubusercontent.com/dehyde/sine-web-panels/main/README.md",
   "image": "https://raw.githubusercontent.com/dehyde/sine-web-panels/main/assets/preview.svg",
   "ai": "yes",
-  "js": true,
   "style": {
     "chrome": "scripts/web-panels.css"
   },

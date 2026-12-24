@@ -12,8 +12,10 @@
 //   closing the attachment preview made 63 DOM mutations before the key's
 //   task ended; an Escape with nothing to close made 1.
 // - It is a frame script, not a JSWindowActor: actors registered at runtime
-//   never attach to web content — getActor() throws "doesn't match remote
-//   type 'webIsolated=…'" even for a clone of a built-in actor.
+//   were refused in web content (getActor() throws "doesn't match remote type
+//   'webIsolated=…'"), even a clone of a built-in actor. The ones tried on
+//   1.27.1b did not set safeForUntrustedWebProcess, which Firefox requires
+//   there; an actor with it is untried.
 (function () {
   if (this.sineWebPanelsEscape) {
     return;
