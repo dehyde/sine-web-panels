@@ -293,12 +293,17 @@ test("the finder opens addresses, searches words and does neither with a possibl
     "mail.example/login user:secret",
     "https://mail.example/ bob@example.com:secret",
     "https://mail.example bob@example.com secret",
+    "https://mail.example/login?next=/ bob@example.com secret",
+    "https://mail.example/login? bob@example.com:secret",
+    "https://mail.example/login?a=b user:secret@box.example",
+    "//bob@example.com:12345",
   ]) {
     assert.deepEqual(finderTarget(text), { action: "refuse-sign-in" }, text);
   }
   for (const text of [
     "who is ada", "note: buy milk", "16:9", "10:30:15", "10:30am", "1:1000", "std::vector", "C++ std::move",
-    "python:3.12", "isbn:9780131103627", "C:\\Windows", "about:config", "", null,
+    "python:3.12", "isbn:9780131103627", "C:\\Windows", "about:config", "\u{1F642}",
+    "https://mail.example%2ecom", "", null,
   ]) {
     assert.deepEqual(finderTarget(text), { action: "search" }, String(text));
   }

@@ -329,7 +329,7 @@ export function looksLikeSignIn(text) {
 // Optional scheme, sign-in, host, port and the rest, as typed. No spaces up to the
 // end of the port; the host only has characters of a name.
 const TYPED_ADDRESS =
-  /^(https?:[\\/]*|\/\/)?(?:([^\s/?#\\]*)@)?(\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}\p{So}_-]+(?:\.[\p{L}\p{M}\p{N}\p{So}_-]+)*\.?)(:\d{0,5})?(?=[\\/?#]|$)(.*)$/iu;
+  /^(?:(https?:[\\/]*)|\/\/)?(?:([^\s/?#\\]*)@)?(?!https?:)(\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}\p{So}_-]+(?:\.[\p{L}\p{M}\p{N}\p{So}_-]+)*\.?)(:\d{0,5})?(?=[\\/?#]|$)(.*)$/iu;
 // "ss@mail.example" in a path: the end of a password that held a slash.
 const HOST_AFTER_AT = /[^/]@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?=[:/?#]|$)/i;
 
@@ -347,18 +347,20 @@ export function finderTarget(text) {
     return { action: "search" };
   }
   // "CORP\bob:secret", with or without a scheme or a host. Not "C:\Windows".
-  const domain = /^(?:https?:[\\/]*)?[^\\/?#:]*\\/i.exec(typed)?.[0];
+  const domain = /^(?:https?:[\\/]*|\/\/)?[^\\/?#:]*\\/i.exec(typed)?.[0];
   if (domain && /[:@]/.test(typed.slice(domain.length))) {
     return refuseSignIn;
   }
-  // "mail.example/login bob:secret". Not in a pasted query: "https://…/?q=is:open is:issue".
+  // "mail.example/login bob:secret". In a pasted query only with an @, because
+  // "https://…/?q=is:open is:issue" is a query; "https://…/?next=/ bob:secret" opens.
   const space = typed.search(/\s/);
-  if (space > 0 && !/^https?:[^\s?]*\?/i.test(typed) && looksLikeSignIn(typed.slice(space))) {
+  const afterSpace = space > 0 ? typed.slice(space) : "";
+  if ((afterSpace.includes("@") || !/^https?:[^\s?]*\?/i.test(typed)) && looksLikeSignIn(afterSpace)) {
     return refuseSignIn;
   }
   const url = normalizeWebPanelUrl(typed);
   const [, scheme, signIn, host, port, rest] = TYPED_ADDRESS.exec(typed) ?? [];
-  if (!url || !host) {
+  if (!url || !host || !/[\p{L}\p{N}[]/u.test(host)) {
     return looksLikeSignIn(typed) ? refuseSignIn : { action: "search" };
   }
   // A host that can only be meant as one: "nas" may be a user name.
@@ -376,7 +378,7 @@ export function finderTarget(text) {
     if (/^\d+$/.test(host) || /[^/]@/.test(rest)) {
       return refuseSignIn;
     }
-    return { action: "refuse-address", hint: `${port === ":443" ? "https" : "http"}://${typed}` };
+    return { action: "refuse-address", hint: `${port === ":443" ? "https" : "http"}://${typed.replace(/^\/\//, "")}` };
   }
   return { action: "open", url };
 }
