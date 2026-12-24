@@ -379,7 +379,13 @@ export function createPrefs(initial = {}) {
  */
 // sharedPrefs: a second window on the same pref branch, observers included, as
 // real windows are.
-export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWidth = 1600 } = {}) {
+// privateWindow: what Firefox's PrivateBrowsingUtils answers for this window.
+export function createChromeWindow({
+  prefs = {},
+  sharedPrefs = null,
+  viewportWidth = 1600,
+  privateWindow = false,
+} = {}) {
   const document = new FakeDocument();
   const timers = new Map();
   let nextTimer = 1;
@@ -406,6 +412,10 @@ export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWid
 
   const window = {
     document,
+    PrivateBrowsingUtils: {
+      isWindowPrivate: () => privateWindow,
+      permanentPrivateBrowsing: false,
+    },
     innerWidth: viewportWidth,
     // The window message manager: frame scripts in every panel browser answer
     // through it. `deliver` plays the part of a frame script's message.
