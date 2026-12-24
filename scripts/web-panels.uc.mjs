@@ -226,10 +226,14 @@ export class SineWebPanels {
   #edge;
   #collapsed = false;
   #peeking = false;
+  // Rail plus one gap, in px: what a docked rail takes from the content, and
+  // how much further in the panel starts over a collapsed one.
+  #railStrip = 0;
   #peekTimer = null;
   #fullscreen = false;
   #fullscreenObserver;
   #sidebarSideObserver;
+  #pageSizeObserver;
   #restoreAfterFullscreen = null;
   #navBack;
   #navForward;
@@ -291,6 +295,8 @@ export class SineWebPanels {
     this.#fullscreenObserver = null;
     this.#sidebarSideObserver?.disconnect();
     this.#sidebarSideObserver = null;
+    this.#pageSizeObserver?.disconnect();
+    this.#pageSizeObserver = null;
     if (this.#closeTimer) {
       this.window.clearTimeout(this.#closeTimer);
       this.#closeTimer = null;
@@ -425,6 +431,13 @@ export class SineWebPanels {
     this.window.gBrowser?.tabContainer?.addEventListener("TabAttrModified", this.#onTabAttrModified, { signal });
     this.#observeFullscreen();
     this.#observeSidebarSide();
+    this.#pageSizeObserver = new this.window.ResizeObserver(() => {
+      // A drag owns the width until it ends. In fullscreen the page's size is
+      // the whole screen's, and a panel that stays open there does not use it.
+      if (!this.#resizeState && !this.#fullscreen) {
+        this.#syncDisplayWidth();
+      }
+    });
     this.#applyResizerColor();
     this.#applyCollapsedState(this.#store.collapsed);
     this.#render();
@@ -645,7 +658,7 @@ export class SineWebPanels {
     // Content fullscreen belongs to the page, and a collapsed rail has no
     // strip of window to reserve. Releasing here rather than only at the
     // transition means every caller re-asserts the right layout.
-    if (this.#fullscreen || this.#collapsed) {
+    if (this.#fullscreen) {
       this.#releaseChromeLayout();
       return;
     }
@@ -654,9 +667,20 @@ export class SineWebPanels {
     const styles = this.window.getComputedStyle(this.#root);
     const railSize = Number.parseFloat(styles.getPropertyValue("--sine-web-panels-rail-size")) || 36;
     const gap = Number.parseFloat(styles.getPropertyValue("--sine-web-panels-gap")) || 8;
-    const reservedSize = `${railSize + gap}px`;
+    this.#railStrip = railSize + gap;
+    // On the document root in both states: it is what anchors the panel, its
+    // buttons, the resizer and the finder, and all four open over a collapsed
+    // rail too.
+    const documentRoot = this.document.documentElement;
+    documentRoot.setAttribute("sine-web-panels-side", side);
+    documentRoot.toggleAttribute("sine-web-panels-rail-collapsed", this.#collapsed);
+    if (this.#collapsed) {
+      this.#releaseReservedStrip();
+      return;
+    }
+
+    const reservedSize = `${this.#railStrip}px`;
     this.#browserChrome.setAttribute("sine-web-panels-side", side);
-    this.document.documentElement.setAttribute("sine-web-panels-side", side);
     this.#browserChrome.style.setProperty(
       "--sine-web-panels-reserved-inline-size",
       reservedSize
@@ -681,8 +705,13 @@ export class SineWebPanels {
   // stylesheet can override it — content fullscreen has to take it off in
   // script.
   #releaseChromeLayout() {
-    this.#browserChrome?.removeAttribute("sine-web-panels-side");
     this.document?.documentElement?.removeAttribute("sine-web-panels-side");
+    this.document?.documentElement?.removeAttribute("sine-web-panels-rail-collapsed");
+    this.#releaseReservedStrip();
+  }
+
+  #releaseReservedStrip() {
+    this.#browserChrome?.removeAttribute("sine-web-panels-side");
     this.#browserChrome?.style.removeProperty("--sine-web-panels-reserved-inline-size");
     this.#contentContainer?.style.removeProperty("margin-inline-start");
     this.#contentContainer?.style.removeProperty("margin-inline-end");
@@ -731,7 +760,6 @@ export class SineWebPanels {
     this.#edge.hidden = !collapsed;
     this.#updateToggleLabel();
     this.#syncChromeLayout();
-    this.#syncDisplayWidth();
   }
 
   // The handle sits outside #sine-web-panels-root, in the panel frame, so the
@@ -844,7 +872,6 @@ export class SineWebPanels {
     // the rail, the panel overlay, the resizer — is keyed off the attributes
     // this sets.
     this.#syncChromeLayout();
-    this.#syncDisplayWidth();
   }
 
   // The rail is browser chrome, so it has no business sitting on top of a
@@ -901,6 +928,9 @@ export class SineWebPanels {
     this.#root.removeAttribute("fullscreen");
     this.document.documentElement.removeAttribute("sine-web-panels-panel-fullscreen");
     this.#syncChromeLayout();
+    if (this.#activeId) {
+      this.#followPageSize();
+    }
 
     const restoreId = this.#restoreAfterFullscreen;
     this.#restoreAfterFullscreen = null;
@@ -1031,6 +1061,9 @@ export class SineWebPanels {
     const switching = Boolean(this.#activeId && this.#activeId !== item.id);
     const parentTab = this.#currentVisibleTab() ?? this.#activeParentTab;
     const panelTab = this.#runtime.ensurePanelTab(item, parentTab, this.#store.resolveUrl(item));
+    // Before the panel is attached, so its page is never laid out at a width
+    // from another window size.
+    this.#syncDisplayWidth();
     if (!this.#openSurface(parentTab, panelTab)) {
       console.warn("[Web Panels] Could not attach managed panel tab to a Zen browser surface.");
       return;
@@ -1038,6 +1071,7 @@ export class SineWebPanels {
 
     this.#activeId = item.id;
     this.#activeParentTab = parentTab;
+    this.#followPageSize();
     if (this.#homeResetPanelId !== item.id) {
       this.#homeResetPanelId = null;
       this.#homeResetPhase = null;
@@ -1099,6 +1133,7 @@ export class SineWebPanels {
     this.#root.removeAttribute("open");
     this.#root.removeAttribute("opening");
     this.#root.removeAttribute("closing");
+    this.#pageSizeObserver?.disconnect();
     this.#render();
   }
 
@@ -2216,6 +2251,13 @@ export class SineWebPanels {
       console.error("[Web Panels] Could not measure the page viewport.", error);
     }
 
+    // A collapsed rail takes nothing from the container, but the panel still
+    // starts past it.
+    if (rect && this.#collapsed) {
+      const left = rect.left + (this.#placementSide() === "left" ? this.#railStrip : 0);
+      rect = { top: rect.top, left, width: rect.width - this.#railStrip, height: rect.height };
+    }
+
     return panelMaxWidthFromViewport(rect, {
       top: 0,
       left: 0,
@@ -2232,13 +2274,40 @@ export class SineWebPanels {
       return;
     }
 
-    const width = this.#clampWidth(this.#store.width);
-    this.#root.style.setProperty("--sine-web-panels-width", `${width}px`);
-    this.document.documentElement.style.setProperty("--sine-web-panels-width", `${width}px`);
+    const width = `${this.#clampWidth(this.#store.width)}px`;
+    const documentStyle = this.document.documentElement.style;
+    // Runs once a frame while the page animates, and a custom property on the
+    // document root restyles all of the chrome.
+    if (documentStyle.getPropertyValue("--sine-web-panels-width") === width) {
+      return;
+    }
+    this.#root.style.setProperty("--sine-web-panels-width", width);
+    documentStyle.setProperty("--sine-web-panels-width", width);
   }
 
+  // The last word on an open panel's width is the observer's, which measures
+  // the layout about to be painted. An event handler can measure one that is
+  // not: measured 2026-12-23 (Zen 1.22.1b and 1.27.1b, Wayland), as fullscreen
+  // ends the window can be laid out 40px too narrow (3400 of 3440) until its
+  // next frame, and the sidebar's own animation (leaving compact mode) can end
+  // on another size with no resize event. Disconnected first, because a
+  // new observe() reports whatever the size, while observing the same element
+  // again reports nothing (measured, both versions).
+  // The panel is positioned out of flow, so its width does not resize the page.
+  #followPageSize() {
+    this.#pageSizeObserver.disconnect();
+    const container = this.#findContentContainer();
+    if (container) {
+      this.#pageSizeObserver.observe(container);
+    }
+  }
+
+  // The page's own changes reach the observer without this; it picks up a width
+  // saved from another window.
   #onWindowResize = () => {
-    this.#syncDisplayWidth();
+    if (this.#activeId) {
+      this.#followPageSize();
+    }
   };
 
   #onDocumentClick = event => {

@@ -402,6 +402,7 @@ export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWid
 
   const observerTopics = new Map();
   const mutationObservers = [];
+  const resizeObservers = [];
 
   const window = {
     document,
@@ -456,6 +457,22 @@ export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWid
       disconnect() {
         const index = mutationObservers.indexOf(this);
         if (index !== -1) mutationObservers.splice(index, 1);
+      }
+    },
+    // Reports when `layout()` is pumped, as the browser does once a frame: every
+    // newly observed element, then only those whose size changed.
+    ResizeObserver: class {
+      constructor(callback) {
+        this.callback = callback;
+        this.sizes = new Map();
+        resizeObservers.push(this);
+      }
+      // Observing the same element again changes nothing, as in Gecko.
+      observe(target) {
+        if (!this.sizes.has(target)) this.sizes.set(target, null);
+      }
+      disconnect() {
+        this.sizes.clear();
       }
     },
     SessionStore: {
@@ -627,6 +644,21 @@ export function createChromeWindow({ prefs = {}, sharedPrefs = null, viewportWid
           observer.callback([{ attributeName: name }]);
         }
       }
+    },
+
+    /** One frame's layout: runs the resize observers. Returns how many reported. */
+    layout() {
+      let reported = 0;
+      for (const observer of resizeObservers) {
+        for (const [target, last] of observer.sizes) {
+          const { width, height } = target.getBoundingClientRect();
+          if (last === `${width}x${height}`) continue;
+          observer.sizes.set(target, `${width}x${height}`);
+          observer.callback([{ target }]);
+          reported++;
+        }
+      }
+      return reported;
     },
 
     notify(topic) {

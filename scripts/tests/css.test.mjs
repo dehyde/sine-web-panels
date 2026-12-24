@@ -67,6 +67,41 @@ test("the short resize cue remains visible while its edge is hovered", () => {
 });
 
 // --------------------------------------------------------------------------
+// The panel sits beside the rail, never under it. The rects themselves are
+// measured in the real browser; these hold the declarations they rest on.
+// --------------------------------------------------------------------------
+
+test("the panel is placed by its own container, not by whatever contains a fixed box", () => {
+  const frame = rule(".browserSidebarContainer.sine-web-panels-overlay .browserContainer");
+
+  assert.match(frame, /\n  position:\s*absolute\s*!important/);
+  assert.doesNotMatch(frame, /position:\s*fixed/);
+});
+
+test("over a collapsed rail the panel leaves the rail's whole strip free", () => {
+  assert.match(rule(":root"), /--sine-web-panels-panel-offset:\s*var\(--sine-web-panels-gap\)/);
+  assert.match(
+    rule(":root[sine-web-panels-rail-collapsed]"),
+    /--sine-web-panels-panel-offset:\s*var\(--sine-web-panels-visible-rail-size\)/
+  );
+  for (const [side, edge] of [["right", "end"], ["left", "start"]]) {
+    assert.match(
+      rule(`:root[sine-web-panels-side="${side}"] .browserSidebarContainer.sine-web-panels-overlay .browserContainer`),
+      new RegExp(`inset-inline-${edge}:\\s*var\\(--sine-web-panels-panel-offset\\)`)
+    );
+  }
+});
+
+test("the peeked rail is opaque whatever Zen's theme background is", () => {
+  // Zen puts gradients and translucent colours in --zen-main-browser-background.
+  const peeked = rule("#sine-web-panels-root[collapsed][peeking] #sine-web-panels-rail");
+
+  assert.match(peeked, /\n  background:\s*var\(--sine-web-panels-opaque-surface\)/);
+  assert.match(peeked, /\n  color:\s*var\(--sine-web-panels-panel-color\)/, "legible on that surface");
+  assert.match(peeked, /--toolbarbutton-icon-fill:\s*var\(--sine-web-panels-panel-color\)/, "icons too");
+});
+
+// --------------------------------------------------------------------------
 // Navigation controls: Tom's condition for merging was that the gradient
 // header over the panel's content goes. His decision (2026-09-09): a few
 // floating controls beside the panel, always there, nothing appearing and
