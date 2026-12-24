@@ -230,6 +230,12 @@ test("the finder opens addresses, searches words and does neither with a possibl
     ["user:secret@mail.example", "https://mail.example/"],
     ["user:secret@nas:8080", "http://nas:8080/"],
     ["https://bob@mail.example:8443/", "https://mail.example:8443/"],
+    ["https://box.example/issues?q=is:open is:issue", "https://box.example/issues?q=is:open%20is:issue"],
+    ["https:/mail.example/x?token=abc", "https://mail.example/x?token=abc"],
+    ["//mail.example/x?token=abc", "https://mail.example/x?token=abc"],
+    ["https://mail.example\\x", "https://mail.example/x"],
+    ["https://mail.example:/x", "https://mail.example/x"],
+    ["http:nas:8080", "http://nas:8080/"],
   ];
   for (const [text, url] of opens) {
     assert.deepEqual(finderTarget(text), { action: "open", url }, text);
@@ -261,6 +267,14 @@ test("the finder opens addresses, searches words and does neither with a possibl
     "bob@example.com,secret",
     "bob@example.com|secret",
     "bob@example.com : secret",
+    "bob@example.com / secret",
+    "bob@example.com | secret",
+    "bob@example.com - secret",
+    "bob@example.com -> secret",
+    "bob@example.com = secret",
+    "bob@example.com=secret",
+    "bob@example.com/secret",
+    "123:4567%40mail.example",
     "1234:5678",
     "pw=secret",
     "user=bob&password=secret",
@@ -291,11 +305,12 @@ test("the finder opens addresses, searches words and does neither with a possibl
 });
 
 test("deciding what to do with a long text takes no noticeable time", () => {
-  for (const part of ["a:", "a@", "a@b:", "a.", "\\", "password ", "a ", "https://", "\u00E9"]) {
+  for (const part of ["a:", "a@", "a@b:", "a.", "\\", "password ", "a ", "https://", "\u00E9", "\\/"]) {
     for (const length of [2_000, 100_000]) {
-      const text = part.repeat(length / part.length);
+      const text = `https:${part.repeat(length / part.length)}`;
       const start = performance.now();
       finderTarget(text);
+      finderTarget(text.slice("https:".length));
       finderTarget(`${text}@`);
       assert.ok(performance.now() - start < 500, `${part} x ${length}`);
     }
