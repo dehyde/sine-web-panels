@@ -216,6 +216,13 @@ export function normalizeWebPanelUrl(rawUrl) {
     return null;
   }
 
+  // The URL parser reads a backslash as a slash, so in "CORP\\bob:secret@host"
+  // the sign-in would become the path, which is not removed. A backslash after
+  // the host's own slash is left alone: saved URLs may hold one in the query.
+  if (/^(?:https?:[\\/]*)?[^\\/?#]*\\/i.test(trimmed) && trimmed.includes("@")) {
+    return null;
+  }
+
   let candidate = trimmed;
   const scheme = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmed)?.[1].toLowerCase();
   if (!scheme) {
@@ -248,31 +255,124 @@ export function normalizeWebPanelUrl(rawUrl) {
   }
 }
 
-// For text that is not a URL and would otherwise go to a search engine: does it
-// look like it holds a user:password@host? A guess that leans towards yes,
-// because a search not made costs less than a password sent. The user name may
-// be an email address. The first pattern finds a sign-in without spaces anywhere
-// in the text; the second allows spaces in the password, but only for the first
-// colon and when the text ends with the host and its path. Not recognised: a
-// space right after the colon, which reads as prose ("note: mail bob@example.com").
-const SIGN_IN_ANYWHERE = /(?:^|[\s/])[^\s:/]*:(?!\/\/)\S+@\S/;
+// For text that would otherwise go to a search engine: does it look like it
+// holds a user name and password? A guess that leans towards yes, because a
+// search not made costs less than a password sent. The user name may be an email
+// address. SIGN_IN_ANYWHERE finds user:password@ without spaces anywhere in the
+// text; SIGN_IN_WITH_SPACES allows spaces in the password, but only for the first
+// colon and when the text ends with the host and its path. Not recognised, among
+// others: a name and password with only a space between them, unless the name is
+// an email address; "bob: secret", which reads as prose; name:password without
+// an @ among three or more words, or when the name is a search operator or a
+// scheme ("from:secret", "data:secret").
+const SIGN_IN_ANYWHERE = /(?:^|[\s/])[^\s:/]*:(?!\/\/)\S+@/;
 const SIGN_IN_WITH_SPACES = /^(?:[a-z][a-z\d+.-]*:\/\/)?[^:/]*:(?!\/\/)\S.*@[^\s@/?#]+(?:[/?#].*)?$/i;
 // "site:medium.com/@bob" is a search operator, not a user called "site".
 const SITE_OPERATOR = /(^|[\s"(-])site:[a-z\d-]+(?:\.[a-z\d-]+)+(?=[\s/]|$)/gi;
 // The patterns are quadratic (measured in node: 2.6 s for 100,000 characters, 1.5 ms for
 // 2,048), so longer text with an @ is taken for a sign-in unread.
 const SIGN_IN_MAX_LENGTH = 2048;
+const EMAIL = /^[^\s@:/]+@[^\s@:/]+\.[^\s@:/]+$/;
+const EMAIL_AND_PASSWORD = /(?:^|[\s/])[^\s@:/]+@[^\s@:;,|/]+(?:\s*:\s*|[;,|])[^\s/]/;
+const NAMED_PASSWORD = /(?:^|[\s&?;,])(?:pass|password|passwd|passphrase|pwd|pw|pin)\s*[:=]\s*\S/i;
+const NAMED_USER = /^(?:user|username|login)\s*[:=]\s*\S+$/i;
+const NAME_AND_VALUE = /^["(-]*([^\s:]+):(\S+)$/;
+// "10:30am", "16:9", "119:105", "1:1000"
+const NUMBER_PAIR = /^\d{1,3}:\d[^\s@]*$/;
+const VERSION = /^\d+(?:\.\d+)+$/;
+const NOT_USER_NAMES = new Set([
+  "after", "allintitle", "allinurl", "arxiv", "before", "cache", "define", "doi", "error", "ext",
+  "filetype", "from", "inanchor", "intext", "intitle", "inurl", "isbn", "lang", "related", "repo",
+  "site", "title",
+]);
+
+function isNameAndPassword(word) {
+  const [, name, value] = NAME_AND_VALUE.exec(word) ?? [];
+  return Boolean(name) && !NUMBER_PAIR.test(word) && !VERSION.test(value) &&
+    !/^:\w/.test(value) && // std::vector
+    !(name.length === 1 && value.startsWith("\\")) && // C:\Windows
+    !NOT_USER_NAMES.has(name.toLowerCase()) && !NON_WEB_SCHEMES.has(name.toLowerCase());
+}
 
 export function looksLikeSignIn(text) {
-  let value = String(text ?? "");
-  if (!value.includes("@")) {
-    return false;
-  }
+  // NFKC turns the full-width "：" and "＠" into the plain ones.
+  let value = String(text ?? "").normalize("NFKC").replace(/%40/g, "@").replace(/%3a/gi, ":").trim();
   if (value.length > SIGN_IN_MAX_LENGTH) {
-    return true;
+    return value.includes("@") || NAMED_PASSWORD.test(value);
   }
   value = value.replace(SITE_OPERATOR, "$1").trim();
-  return SIGN_IN_ANYWHERE.test(value) || SIGN_IN_WITH_SPACES.test(value);
+  if (
+    NAMED_PASSWORD.test(value) || NAMED_USER.test(value) || EMAIL_AND_PASSWORD.test(value) ||
+    SIGN_IN_ANYWHERE.test(value) || (value.includes("@") && SIGN_IN_WITH_SPACES.test(value))
+  ) {
+    return true;
+  }
+  // In short text a single name:value is enough. A scheme in front of a word
+  // changes nothing, and a URL without a colon or an @ is not counted.
+  const words = [];
+  for (const word of value.split(/\s+/)) {
+    const bare = word.replace(/^[a-z][a-z\d+.-]*:[\\/]+/i, "");
+    if (bare === word || /[:@]/.test(bare)) {
+      words.push(bare);
+    }
+  }
+  if (words.length > 2) {
+    return false;
+  }
+  return words.some(isNameAndPassword) || (words.length === 2 &&
+    (EMAIL.test(words[0]) || (words[0].endsWith(":") && words[1].includes("@")) || /^:[^\s:]{3}/.test(words[1])));
+}
+
+// Optional scheme, sign-in, host, port and the rest, as typed. No spaces and no
+// backslash up to the end of the port; the host only has characters of a name.
+const TYPED_ADDRESS =
+  /^(https?:\/\/)?(?:([^\s/?#\\]*)@)?(\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}_-]+(?:\.[\p{L}\p{M}\p{N}_-]+)*\.?)(:\d{1,5})?(?=[/?#]|$)(.*)$/iu;
+// "ss@mail.example" in a path: the end of a password that held a slash.
+const HOST_AFTER_AT = /[^/]@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?=[:/?#]|$)/i;
+
+// What the finder does with text that matches no panel or tab: open a URL,
+// search, or neither. Only what has the shape of an address opens, because even
+// a wrong host name sends what was typed to a DNS server. "user:12345" and
+// "nas:8080" have the same shape, so a bare name with a port needs http:// in
+// front. Still opened: "first.last:12345", "http://user:12345", a lone word, and
+// the end of a password that itself looks like a host ("user:p@ss.word").
+export function finderTarget(text) {
+  const typed = String(text ?? "").trim();
+  const refuseSignIn = { action: "refuse-sign-in" };
+  if (NUMBER_PAIR.test(typed)) {
+    return { action: "search" };
+  }
+  // "CORP\bob:secret", with or without a scheme or a host. Not "C:\Windows".
+  if (/^(?:https?:[\\/]*)?[^\\/?#:]*\\.*[:@]/i.test(typed)) {
+    return refuseSignIn;
+  }
+  const space = typed.search(/\s/);
+  if (space > 0 && looksLikeSignIn(typed.slice(space))) {
+    return refuseSignIn;
+  }
+  const url = normalizeWebPanelUrl(typed);
+  const [, scheme, signIn, host, port, rest] = TYPED_ADDRESS.exec(typed) ?? [];
+  if (!url || !host) {
+    return looksLikeSignIn(typed) ? refuseSignIn : { action: "search" };
+  }
+  // A host that can only be meant as one: "nas" may be a user name.
+  const isPlainHost = /^localhost$|\./i.test(host) || host.startsWith("[");
+  if (signIn !== undefined) {
+    // The host may be the end of a password with an @ ("user:P@ssw0rd"), and the
+    // port a password after an email address ("bob@example.com:12345").
+    const hasPassword = signIn.includes(":");
+    if (rest.includes("@") || (!isPlainHost && !(hasPassword && port)) || (port && !hasPassword && !scheme)) {
+      return refuseSignIn;
+    }
+  } else if (port && HOST_AFTER_AT.test(rest) && !(scheme && isPlainHost)) {
+    return refuseSignIn;
+  } else if (!scheme && !isPlainHost && (port || /[:@]/.test(rest))) {
+    if (/^\d+$/.test(host) || /[^/]@/.test(rest)) {
+      return refuseSignIn;
+    }
+    return { action: "refuse-address", hint: `${port === ":443" ? "https" : "http"}://${typed}` };
+  }
+  return { action: "open", url };
 }
 
 export function sameOrigin(a, b) {

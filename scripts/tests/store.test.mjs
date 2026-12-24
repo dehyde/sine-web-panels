@@ -6,6 +6,7 @@ const {
   clampWebPanelWidth,
   formatWebPanelUnreadCount,
   isPrivateWindow,
+  finderTarget,
   looksLikeSignIn,
   MIN_PANEL_WIDTH,
   normalizeResizerColor,
@@ -129,6 +130,8 @@ test("user:password@host loses the sign-in and is then read as if only the rest 
     ["user:pa ss@mail.example", null],
     ["user:pa/ss@mail.example", null],
     ["user:1\\ss@mail.example", null],
+    ["CORP\\bob:secret@mail.example", null],
+    ["https://CORP\\bob:secret@mail.example", null],
   ]) {
     assert.equal(normalizeWebPanelUrl(input), expected, input);
   }
@@ -157,6 +160,23 @@ test("looksLikeSignIn tells these sign-ins from this prose", () => {
     "site:example.com user:secret@host",
     "site:example.com/user:secret@host",
     "site:secret@host",
+    "user:secret",
+    "bob@example.com:secret",
+    "bob@example.com secret",
+    "login bob@example.com:secret please now",
+    "user:secret@",
+    "user:@mail.example",
+    "user: secret@mail.example",
+    "user:secret%40mail.example",
+    "user%3Asecret",
+    "user\uFF1Asecret",
+    "user:secret\uFF20mail.example",
+    "ssh root:secret",
+    "https://mail.example user:secret",
+    "the password: secret for mail",
+    "pwd=secret",
+    "bob@example.com: secret",
+    "user: secret",
   ]) {
     assert.equal(looksLikeSignIn(text), true, text);
   }
@@ -166,18 +186,119 @@ test("looksLikeSignIn tells these sign-ins from this prose", () => {
     "note: mail bob@example.com",
     "site:example.com cats",
     "javascript:alert(1)",
-    "foo:bar",
     "from:@bob",
+    "define:word",
+    "10:30",
+    "ratio 16:9",
+    "docker compose node:20",
+    "password manager",
     "see http://example.com/@bob",
     "site:medium.com/@bob",
     "site:github.com foo@bar.com",
     "cats -site:example.com @bob",
-    "re: bob@example.com: hello",
     "bob@example.com",
     "",
     null,
   ]) {
     assert.equal(looksLikeSignIn(text), false, String(text));
+  }
+});
+
+test("a saved URL with a backslash and an @ in its query is kept", () => {
+  const url = "https://mail.example/?q=a\\b@c";
+  assert.equal(normalizeWebPanelUrl(url), url);
+});
+
+test("the finder opens addresses, searches words and does neither with a possible sign-in", () => {
+  const opens = [
+    ["localhost:8080", "http://localhost:8080/"],
+    ["localhost:8080/Admin?Id=Ab", "http://localhost:8080/Admin?Id=Ab"],
+    ["app.localhost:3000/@vite/client", "http://app.localhost:3000/@vite/client"],
+    ["mail.example:8443/a", "http://mail.example:8443/a"],
+    ["mail.example:443/a", "https://mail.example/a"],
+    ["my_host.lan:3000", "http://my_host.lan:3000/"],
+    ["192.168.1.5:3000", "http://192.168.1.5:3000/"],
+    ["[::1]:8080", "https://[::1]:8080/"],
+    ["m\u00FCnchen.example", "https://xn--mnchen-3ya.example/"],
+    ["http://nas:8080", "http://nas:8080/"],
+    ["http://nas:5173/@vite/client", "http://nas:5173/@vite/client"],
+    ["http://nas:5173/npm/vue@3.4/x.js", "http://nas:5173/npm/vue@3.4/x.js"],
+    ["https://mail.example:8443/to/ada@box.example", "https://mail.example:8443/to/ada@box.example"],
+    ["nas/photos", "https://nas/photos"],
+    ["mail.example/@bob", "https://mail.example/@bob"],
+    ["mail.example/a b", "https://mail.example/a%20b"],
+    ["user:secret@mail.example", "https://mail.example/"],
+    ["user:secret@nas:8080", "http://nas:8080/"],
+    ["https://bob@mail.example:8443/", "https://mail.example:8443/"],
+  ];
+  for (const [text, url] of opens) {
+    assert.deepEqual(finderTarget(text), { action: "open", url }, text);
+  }
+  for (const [text, hint] of [
+    ["user:12345", "http://user:12345"],
+    ["nas:8080/x", "http://nas:8080/x"],
+    ["nas:443", "https://nas:443"],
+    ["nas/wiki/Talk:Main", "http://nas/wiki/Talk:Main"],
+  ]) {
+    assert.deepEqual(finderTarget(text), { action: "refuse-address", hint }, text);
+    assert.equal(finderTarget(hint).action, "open", hint);
+  }
+  for (const text of [
+    "user:secret",
+    "https://user:secret",
+    "https://bob@example.com:secret",
+    "http://user:12345678",
+    "https://user\uFF1A12345",
+    "https://user%3Asecret",
+    "ftp://user:secret",
+    "ssh://root@host:secret",
+    "user:P@ssw0rd",
+    "bob@example.com:P@ssw0rd",
+    "https://user:P@ssw0rd",
+    "bob@example.com:12345",
+    "bob@corp:12345",
+    "bob@example.com;secret",
+    "bob@example.com,secret",
+    "bob@example.com|secret",
+    "bob@example.com : secret",
+    "1234:5678",
+    "pw=secret",
+    "user=bob&password=secret",
+    "CORP\\bob:secret",
+    "CORP\\bob@example.com",
+    "CORP\\bob secret@mail.example",
+    "CORP\\bob:secret@mail.example",
+    "https://CORP\\bob:secret",
+    "https://CORP\\bob:12345",
+    "CORP/bob:secret@mail.example",
+    "user:pa@ss/word@mail.example",
+    "https://user:pa@ss/word@mail.example",
+    "https://user:12/word@mail.example",
+    "first.last:12/word@mail.example",
+    "user:secret@mail.example/@bob",
+    "mail.example/login user:secret",
+    "https://mail.example/ bob@example.com:secret",
+    "https://mail.example bob@example.com secret",
+  ]) {
+    assert.deepEqual(finderTarget(text), { action: "refuse-sign-in" }, text);
+  }
+  for (const text of [
+    "who is ada", "note: buy milk", "16:9", "10:30:15", "10:30am", "1:1000", "std::vector", "C++ std::move",
+    "python:3.12", "isbn:9780131103627", "C:\\Windows", "about:config", "", null,
+  ]) {
+    assert.deepEqual(finderTarget(text), { action: "search" }, String(text));
+  }
+});
+
+test("deciding what to do with a long text takes no noticeable time", () => {
+  for (const part of ["a:", "a@", "a@b:", "a.", "\\", "password ", "a ", "https://", "\u00E9"]) {
+    for (const length of [2_000, 100_000]) {
+      const text = part.repeat(length / part.length);
+      const start = performance.now();
+      finderTarget(text);
+      finderTarget(`${text}@`);
+      assert.ok(performance.now() - start < 500, `${part} x ${length}`);
+    }
   }
 });
 

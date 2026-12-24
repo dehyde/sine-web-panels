@@ -6,6 +6,7 @@ import {
   SEPARATOR_TYPE,
   WebPanelsStore,
   clampWebPanelWidth,
+  finderTarget,
   isPrivateWindow,
   loadPrincipalFor,
   looksLikeSignIn,
@@ -1705,12 +1706,17 @@ export class SineWebPanels {
   }
 
   #openLabel(query) {
-    if (normalizeWebPanelUrl(query)) {
-      return `Open ${query}`;
+    const { action, hint } = finderTarget(query);
+    switch (action) {
+      case "open":
+        return `Open ${query}`;
+      case "refuse-sign-in":
+        return "Not searched: this looks like a user name and password";
+      case "refuse-address":
+        return `Not opened: for an address, type ${hint}`;
+      default:
+        return `Search for “${query}”`;
     }
-    return looksLikeSignIn(query)
-      ? "Not searched: this looks like a user name and password"
-      : `Search for “${query}”`;
   }
 
   #finderEntries() {
@@ -1732,10 +1738,10 @@ export class SineWebPanels {
       return;
     }
     if (entry.kind === "open") {
-      const url = normalizeWebPanelUrl(entry.query);
-      if (url) {
+      const { action, url } = finderTarget(entry.query);
+      if (action === "open") {
         this.#openInNewTab(url);
-      } else {
+      } else if (action === "search") {
         this.#searchInNewTab(entry.query);
       }
     }
