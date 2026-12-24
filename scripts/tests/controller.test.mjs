@@ -420,6 +420,224 @@ test("the shortcut is dormant in fullscreen", () => {
   );
 });
 
+// A right-hand panel open in an 800px page, with a 1506px width saved from a
+// larger window. The fake lays nothing out: the panel's box is set to the
+// width the controller put on it.
+function mountForDrag() {
+  const displayWidth = app =>
+    Number.parseInt(app.document.documentElement.style.getPropertyValue("--sine-web-panels-width"), 10);
+  const app = mount({
+    prefs: {
+      [PREFS.width]: "1506",
+      [PREFS.items]: JSON.stringify([{ type: "panel", id: "panel-1", url: "https://mail.example/" }]),
+    },
+    viewportWidth: 800,
+  });
+  app.addTab({ url: "https://plane.example/", select: true });
+  app.root().querySelector('[data-item-id="panel-1"]').dispatch("click");
+  const browser = app.window.gBrowser.selectedTab.linkedBrowser;
+  const shown = displayWidth(app);
+  assert.ok(shown < 800, "clamped to the page");
+  browser.rect = { top: 0, left: 780 - shown, width: shown, height: 900 };
+  browser.closest(".browserContainer").rect = browser.rect;
+
+  const grip = browser.rect.left - 4;
+  const send = (type, dx = 0, pointerId = 1) =>
+    app.document.dispatch(type, { button: 0, pointerId, clientX: grip + dx, clientY: 300 });
+  return { app, shown, send, width: () => displayWidth(app), saved: () => app.prefs.getStringPref(PREFS.width) };
+}
+
+test("pressing and releasing the resize grip without dragging keeps the saved width", () => {
+  const { app, shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown");
+  assert.equal(app.root().getAttribute("resizing"), "true", "the grip was hit");
+  send("pointerup");
+  assert.equal(saved(), "1506");
+  assert.equal(width(), shown);
+  assert.equal(app.root().hasAttribute("resizing"), false);
+});
+
+test("a drag that ends at the width it began with keeps the saved width", () => {
+  const { shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown");
+  send("pointermove", 100);
+  send("pointermove", -300); // Outwards, into the maximum it already had.
+  send("pointerup", -300);
+  assert.equal(saved(), "1506");
+  assert.equal(width(), shown);
+});
+
+test("a window resize during a press on the grip is not taken for a drag", () => {
+  const { app, send, saved } = mountForDrag();
+
+  send("pointerdown");
+  app.window.innerWidth = 700;
+  app.appContent.rect = { top: 0, left: 0, width: 700, height: 900 };
+  app.document.dispatch("resize");
+  send("pointerup");
+  assert.equal(saved(), "1506");
+});
+
+test("a real drag of the resize grip is saved", () => {
+  const { app, shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown");
+  send("pointermove", 100);
+  assert.equal(saved(), "1506", "not before the release");
+  send("pointerup", 100);
+  assert.equal(saved(), String(shown - 100));
+  assert.equal(width(), shown - 100);
+});
+
+test("a resize event between the last move and the release does not undo the drag", () => {
+  const { app, shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown");
+  send("pointermove", 100);
+  app.document.dispatch("resize"); // Must not decide what the release saves.
+  send("pointerup", 100);
+  assert.equal(saved(), String(shown - 100));
+  assert.equal(width(), shown - 100, "what is shown is what was saved");
+});
+
+test("a press on the grip that jitters is not a drag, and past the threshold it is", () => {
+  const { shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown");
+  send("pointermove", 3);
+  send("pointermove", -3);
+  send("pointermove", 3);
+  assert.equal(width(), shown, "nothing moves yet");
+  send("pointerup", 3);
+  assert.equal(saved(), "1506");
+
+  send("pointerdown");
+  send("pointermove", 4);
+  assert.equal(width(), shown - 4, "the panel is where the pointer is, not 4px behind");
+  send("pointermove", 2);
+  assert.equal(width(), shown - 2, "once dragging, small distances count");
+  send("pointerup", 2);
+  assert.equal(saved(), String(shown - 2));
+});
+
+test("another pointer being cancelled does not end the drag", () => {
+  const { app, shown, send, saved, width } = mountForDrag();
+
+  send("pointerdown", 0, 1);
+  send("pointermove", 100, 1);
+  send("pointercancel", 0, 2);
+  assert.equal(width(), shown - 100);
+  assert.ok(app.root().hasAttribute("resizing"));
+  send("pointerup", 100, 1);
+  assert.equal(saved(), String(shown - 100));
+});
+
+test("a drag started while the panel animates out ends with the panel", () => {
+  const { app, shown, send, saved, width } = mountForDrag();
+
+  app.document.dispatch("keydown", keydown("Escape", { key: "Escape" }));
+  assert.ok(app.root().hasAttribute("closing"), "still on its way out");
+  send("pointerdown");
+  assert.ok(app.root().hasAttribute("resizing"), "and its grip still answers");
+  send("pointermove", 100);
+  app.advance(90);
+  assert.equal(app.root().hasAttribute("closing"), false);
+  assert.equal(app.root().hasAttribute("resizing"), false);
+  assert.equal(width(), shown);
+  send("pointerup", 100);
+  assert.equal(saved(), "1506");
+});
+
+for (const [how, abandon] of [
+  ["cancelled by the system", ({ send }) => send("pointercancel")],
+  ["cut short by the panel closing", ({ app }) =>
+    app.document.dispatch("keydown", keydown("Escape", { key: "Escape" }))],
+]) {
+  test(`a drag ${how} is dropped, not saved`, () => {
+    const drag = mountForDrag();
+    const { app, shown, send, saved, width } = drag;
+
+    send("pointerdown");
+    send("pointermove", 100);
+    abandon(drag);
+    assert.equal(width(), shown, "back to the width it had");
+    assert.equal(app.root().hasAttribute("resizing"), false);
+    send("pointermove", 200);
+    assert.equal(width(), shown, "the pointer no longer drags");
+    send("pointerup", 200);
+    assert.equal(saved(), "1506");
+  });
+}
+
+// Over a parent-process page (about:robots, about:preferences) the window's
+// listeners get the page's own events, with clientX/Y counted from the page's
+// corner, and all its coordinates, screenX/Y too, divided by its zoom. This page
+// starts at 186,40 in a window whose inside is at 1000,500.
+function overPage(app, type, x, y, zoom = 1) {
+  app.window.devicePixelRatio = 1.25;
+  app.window.mozInnerScreenX = 1000;
+  app.window.mozInnerScreenY = 500;
+  const page = { nodeType: 9, defaultView: { devicePixelRatio: 1.25 * zoom } };
+  const target = { nodeType: 1, ownerDocument: page, closest: () => null };
+  for (const at of [target, { ...page, closest: () => null }]) {
+    app.document.dispatch(type, {
+      target: at, button: 0, pointerId: 1,
+      clientX: (x - 186) / zoom, clientY: (y - 40) / zoom,
+      screenX: (x + 1000) / zoom, screenY: (y + 500) / zoom,
+    });
+  }
+}
+
+for (const zoom of [1, 1.5]) {
+  test(`a drag that crosses a parent-process page at zoom ${zoom} follows the pointer, not the page's coordinates`, () => {
+    const { app, shown, send, saved, width } = mountForDrag();
+    const grip = 780 - shown - 4;
+
+    send("pointerdown");
+    overPage(app, "pointermove", grip + 40, 300, zoom);
+    assert.equal(width(), shown - 40);
+    overPage(app, "pointerup", grip + 40, 300, zoom);
+    assert.equal(saved(), String(shown - 40));
+  });
+}
+
+test("only a press that is really on the grip starts a resize over a parent-process page", () => {
+  const { app, shown, width } = mountForDrag();
+  const grip = 780 - shown - 4;
+
+  overPage(app, "pointerdown", grip + 186, 300);
+  assert.equal(app.root().hasAttribute("resizing"), false, "its page coordinates match the grip, it does not");
+  overPage(app, "pointermove", grip + 186, 300);
+  assert.equal(app.document.documentElement.hasAttribute("sine-web-panels-resizer-hover"), false);
+  overPage(app, "pointerdown", grip, 920, 1.5);
+  assert.equal(app.root().hasAttribute("resizing"), false, "below the panel, though not in page coordinates");
+  overPage(app, "pointerdown", grip, 300);
+  assert.ok(app.root().hasAttribute("resizing"));
+  app.document.dispatch("pointermove", { button: 0, pointerId: 1, clientX: grip + 40, clientY: 300 });
+  assert.equal(width(), shown - 40, "and the drag counts from where the pointer was");
+});
+
+test("a click on a parent-process page beside the panel closes it, wherever its page coordinates fall", () => {
+  const { app } = mountForDrag();
+  app.advance(1000);
+
+  // 30,300 is left of the panel (66 to 780)...
+  overPage(app, "click", 30, 300);
+  app.advance(90);
+  assert.equal(app.root().hasAttribute("open"), false);
+
+  // ...and so is a click whose page coordinates land inside it.
+  const wide = mountForDrag();
+  wide.app.advance(1000);
+  const browser = wide.app.window.gBrowser.selectedTab.linkedBrowser;
+  browser.rect = { top: 0, left: 100, width: 300, height: 900 };
+  overPage(wide.app, "click", 500, 300);
+  wide.app.advance(90);
+  assert.equal(wide.app.root().hasAttribute("open"), false);
+});
+
 test("a custom handle colour is applied, and clearing it hands back to the theme", () => {
   const app = mount({ prefs: { "sine.web-panels.resizer-color": "#3b82f6" } });
   const root = app.document.documentElement;
