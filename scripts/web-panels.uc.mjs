@@ -1711,7 +1711,7 @@ export class SineWebPanels {
       case "open":
         return `Open ${query}`;
       case "refuse-sign-in":
-        return "Not searched: this looks like a user name and password";
+        return "Not opened or searched: this looks like sign-in details";
       case "refuse-address":
         return `Not opened: for an address, type ${hint}`;
       default:

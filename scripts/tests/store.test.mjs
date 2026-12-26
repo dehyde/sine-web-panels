@@ -177,6 +177,7 @@ test("looksLikeSignIn tells these sign-ins from this prose", () => {
     "pwd=secret",
     "bob@example.com: secret",
     "user: secret",
+    "bob: secret",
   ]) {
     assert.equal(looksLikeSignIn(text), true, text);
   }
@@ -214,22 +215,21 @@ test("the finder opens addresses, searches words and does neither with a possibl
     ["localhost:8080", "http://localhost:8080/"],
     ["localhost:8080/Admin?Id=Ab", "http://localhost:8080/Admin?Id=Ab"],
     ["app.localhost:3000/@vite/client", "http://app.localhost:3000/@vite/client"],
-    ["mail.example:8443/a", "http://mail.example:8443/a"],
-    ["mail.example:443/a", "https://mail.example/a"],
-    ["my_host.lan:3000", "http://my_host.lan:3000/"],
     ["192.168.1.5:3000", "http://192.168.1.5:3000/"],
     ["[::1]:8080", "https://[::1]:8080/"],
     ["m\u00FCnchen.example", "https://xn--mnchen-3ya.example/"],
+    ["localhost:5173/npm/vue@3.4/x.js", "http://localhost:5173/npm/vue@3.4/x.js"],
     ["http://nas:8080", "http://nas:8080/"],
+    ["http://mail.example:8443/a", "http://mail.example:8443/a"],
+    ["http://first.last:12345", "http://first.last:12345/"],
+    ["http://localhost:8080/to/ada@box.example", "http://localhost:8080/to/ada@box.example"],
+    ["https://box.example/wiki/Foo Talk: Main", "https://box.example/wiki/Foo%20Talk:%20Main"],
     ["http://nas:5173/@vite/client", "http://nas:5173/@vite/client"],
     ["http://nas:5173/npm/vue@3.4/x.js", "http://nas:5173/npm/vue@3.4/x.js"],
     ["https://mail.example:8443/to/ada@box.example", "https://mail.example:8443/to/ada@box.example"],
     ["nas/photos", "https://nas/photos"],
     ["mail.example/@bob", "https://mail.example/@bob"],
     ["mail.example/a b", "https://mail.example/a%20b"],
-    ["user:secret@mail.example", "https://mail.example/"],
-    ["user:secret@nas:8080", "http://nas:8080/"],
-    ["https://bob@mail.example:8443/", "https://mail.example:8443/"],
     ["https://box.example/issues?q=is:open is:issue", "https://box.example/issues?q=is:open%20is:issue"],
     ["https:/mail.example/x?token=abc", "https://mail.example/x?token=abc"],
     ["//mail.example/x?token=abc", "https://mail.example/x?token=abc"],
@@ -245,6 +245,13 @@ test("the finder opens addresses, searches words and does neither with a possibl
     ["nas:8080/x", "http://nas:8080/x"],
     ["nas:443", "https://nas:443"],
     ["nas/wiki/Talk:Main", "http://nas/wiki/Talk:Main"],
+    ["first.last:12345", "http://first.last:12345"],
+    ["mail.example:8443/a", "http://mail.example:8443/a"],
+    ["//mail.example:8443/a", "http://mail.example:8443/a"],
+    ["mail.example:443/a", "https://mail.example:443/a"],
+    ["my_host.lan:3000", "http://my_host.lan:3000"],
+    ["localhost.example:12345", "http://localhost.example:12345"],
+    ["mylocalhost:12345", "http://mylocalhost:12345"],
   ]) {
     assert.deepEqual(finderTarget(text), { action: "refuse-address", hint }, text);
     assert.equal(finderTarget(hint).action, "open", hint);
@@ -297,11 +304,42 @@ test("the finder opens addresses, searches words and does neither with a possibl
     "https://mail.example/login? bob@example.com:secret",
     "https://mail.example/login?a=b user:secret@box.example",
     "//bob@example.com:12345",
+    "user:pass@word.end",
+    "https://user:pass@word.end",
+    "user:pass@word.end/x",
+    "user:p@ss:1234",
+    "user:secret@mail.example",
+    "https://user:secret@mail.example/",
+    "user:secret@nas:8080",
+    "user:secret@localhost:8080",
+    "user:secret@192.168.1.5",
+    "p@ss.word",
+    "bob@example.com",
+    "https://bob@mail.example:8443/",
+    "bob: password",
+    "bob : password",
+    "bob :pw",
+    "first.last: 12345",
+    "mail.example bob: password",
+    "https://mail.example bob: password",
+    "mail.example/login bob: password",
+    "(bob: password",
+    "localhost:8080 bob: password",
+    "mail.example:8443 bob: password",
+    "https://nas bob: password",
+    "https://mail.example/ bob: password",
+    "https://@mail.example",
+    "@mail.example",
+    "p\uFF20ss.word",
+    "p%40ss.word",
+    "bob\uFF1A password",
   ]) {
     assert.deepEqual(finderTarget(text), { action: "refuse-sign-in" }, text);
   }
   for (const text of [
-    "who is ada", "note: buy milk", "16:9", "10:30:15", "10:30am", "1:1000", "std::vector", "C++ std::move",
+    "who is ada", "note: buy milk", "Error: foo", "\"intitle: foo\"", "note: https://box.example/a", "define: word", "allintext: foo", "language:python",
+    "Star Wars: Andor", "javascript TypeError: undefined", "St. Elmo: Fire", "site:mail.example TypeError: foo", "about: config",
+    "site: mail.example", "16 : 9", "16:9", "10:30:15", "10:30am", "1:1000", "std::vector", "C++ std::move",
     "python:3.12", "isbn:9780131103627", "C:\\Windows", "about:config", "\u{1F642}",
     "https://mail.example%2ecom", "", null,
   ]) {
@@ -310,7 +348,7 @@ test("the finder opens addresses, searches words and does neither with a possibl
 });
 
 test("deciding what to do with a long text takes no noticeable time", () => {
-  for (const part of ["a:", "a@", "a@b:", "a.", "\\", "password ", "a ", "https://", "\u00E9", "\\/"]) {
+  for (const part of ["a:", "a@", "a@b:", "a.", "\\", "password ", "a ", "https://", "\u00E9", "\\/", "-", "\"", "("]) {
     for (const length of [2_000, 100_000]) {
       const text = `https:${part.repeat(length / part.length)}`;
       const start = performance.now();

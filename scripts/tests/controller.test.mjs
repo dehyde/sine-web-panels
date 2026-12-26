@@ -1827,30 +1827,34 @@ async function finderEnter(app, text) {
   }
 }
 
-test("host:port and user:password@host typed in the finder open; the search engine gets neither", async () => {
+test("localhost:port and http://host:port typed in the finder open; the search engine gets neither", async () => {
   const app = windowOn({ prefs: MAIL_PREFS });
   for (const [text, url] of [
     ["localhost:8080/admin", "http://localhost:8080/admin"],
     ["http://intranet:8443", "http://intranet:8443/"],
-    ["user:hunter2@box.example", "https://box.example/"],
   ]) {
     assert.deepEqual(await finderEnter(app, text), { label: `Open ${text}`, opened: [`tab ${url} 0`], sent: [] });
   }
 });
 
-test("a sign-in that cannot be opened is not searched either, and the row says so", async () => {
+test("a sign-in is neither opened nor searched, and the row says so", async () => {
   const app = windowOn({ prefs: MAIL_PREFS });
-  for (const text of ["ftp://bob@example.com:hunter2@ftp.host/", "bob@example.com:hunter2@bad host", "user:hunter2@bad host", "user:hun ter2@box.example", "ftp://user:hunter2@box.example/", "bob@example.com:hunter2", "bob@example.com:12345", "user:hunter2", "https://user:hunter2", "user:P@ssw0rd", "bob@example.com hunter2", "CORP\\bob:hunter2@box.example"]) {
+  for (const text of ["user:hunter2@box.example", "https://user:hunter2@box.example/", "bob: hunter2", "ftp://bob@example.com:hunter2@ftp.host/", "bob@example.com:hunter2@bad host", "user:hunter2@bad host", "user:hun ter2@box.example", "ftp://user:hunter2@box.example/", "bob@example.com:hunter2", "bob@example.com:12345", "user:hunter2", "https://user:hunter2", "user:P@ssw0rd", "bob@example.com hunter2", "CORP\\bob:hunter2@box.example"]) {
     const { label, opened, sent } = await finderEnter(app, text);
     assert.deepEqual([opened, sent], [[], []], text);
-    assert.match(label, /^Not searched/);
+    assert.match(label, /^Not opened or searched/);
   }
 });
 
-test("a bare name with a port is neither opened nor searched, and the row says how to open it", async () => {
+test("a name with a port is neither opened nor searched, and the row says how to open it", async () => {
   const app = windowOn({ prefs: MAIL_PREFS });
   assert.deepEqual(await finderEnter(app, "user:12345"), {
     label: "Not opened: for an address, type http://user:12345",
+    opened: [],
+    sent: [],
+  });
+  assert.deepEqual(await finderEnter(app, "first.last:12345"), {
+    label: "Not opened: for an address, type http://first.last:12345",
     opened: [],
     sent: [],
   });
