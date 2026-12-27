@@ -190,13 +190,56 @@ function generateId(prefix = "item") {
   return `${prefix}-${Date.now()}-${Math.round(Math.random() * 100000)}`;
 }
 
+// Schemes that are never a web page, even when what follows reads as a port or
+// a sign-in ("javascript:1", "mailto:bob@example.com"). Any other scheme needs
+// no entry: it is refused unless the text is host:port or user:password@host.
+const NON_WEB_SCHEMES = new Set([
+  "about", "blob", "chrome", "data", "file", "jar", "javascript", "mailto", "moz-extension",
+  "moz-icon", "page-icon", "resource", "sip", "sips", "sms", "tel", "view-source", "xmpp",
+]);
+
+// A host and port typed without a scheme. Firefox's address bar assumes http://
+// for these (URIFixup.sys.mjs, read in Firefox 162), so this does too. The
+// pattern is its possiblyHostPortRegex, which tells "localhost:8080/admin" from
+// a scheme, with two differences: names may hold an underscore, and no spaces
+// after the port, so "ratio:16/9 screens" stays a search.
+const HOST_AND_PORT = /^[\w-]+(?:\.[\w-]+)*:\d{1,5}(?:[/?#]\S*)?$/;
+// Port 443 is the exception: plain http to the https port gets no page.
+const HTTPS_PORT = /^[^:/?#]+:443(?:[/?#]|$)/;
+
+// The "user:password@" in front of a host, up to the last @ before the path.
+const SIGN_IN_PREFIX = /^[^\s:@/?#\\]+:[^\s/?#\\]+@(?=[^\s@/?#\\])/;
+
 export function normalizeWebPanelUrl(rawUrl) {
   const trimmed = String(rawUrl ?? "").trim();
   if (!trimmed) {
     return null;
   }
 
-  const candidate = /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  // The URL parser reads a backslash as a slash, so in "CORP\\bob:secret@host"
+  // the sign-in would become the path, which is not removed. A backslash after
+  // the host's own slash is left alone: saved URLs may hold one in the query.
+  if (/^(?:https?:[\\/]*)?[^\\/?#]*\\/i.test(trimmed) && trimmed.includes("@")) {
+    return null;
+  }
+
+  let candidate = trimmed;
+  const scheme = /^([a-zA-Z][a-zA-Z\d+.-]*):/.exec(trimmed)?.[1].toLowerCase();
+  if (!scheme) {
+    candidate = `${HOST_AND_PORT.test(trimmed) && !HTTPS_PORT.test(trimmed) ? "http" : "https"}://${trimmed}`;
+  } else if (scheme !== "http" && scheme !== "https") {
+    if (NON_WEB_SCHEMES.has(scheme)) {
+      return null;
+    }
+    const signIn = SIGN_IN_PREFIX.exec(trimmed);
+    if (signIn) {
+      return normalizeWebPanelUrl(trimmed.slice(signIn[0].length));
+    }
+    if (!HOST_AND_PORT.test(trimmed)) {
+      return null;
+    }
+    candidate = `${HTTPS_PORT.test(trimmed) ? "https" : "http"}://${trimmed}`;
+  }
   try {
     const url = new URL(candidate);
     if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -212,11 +255,181 @@ export function normalizeWebPanelUrl(rawUrl) {
   }
 }
 
+// For text that would otherwise go to a search engine: does it look like it
+// holds a user name and password? A guess that leans towards yes, because a
+// search not made costs less than a password sent. The user name may be an email
+// address. SIGN_IN_ANYWHERE finds user:password@ without spaces anywhere in the
+// text; SIGN_IN_WITH_SPACES allows spaces in the password, but only for the first
+// colon and when the text ends with the host and its path. Not recognised, among
+// others: a name and password with only a space between them, unless the text is
+// just an email address and one more word; "bob: my secret", which reads as prose;
+// name:password without an @ among three or more words, or when the name is a
+// search operator or a scheme ("from:secret", "data:secret").
+const SIGN_IN_ANYWHERE = /(?:^|[\s/])[^\s:/]*:(?!\/\/)\S+@/;
+const SIGN_IN_WITH_SPACES = /^(?:[a-z][a-z\d+.-]*:\/\/)?[^:/]*:(?!\/\/)\S.*@[^\s@/?#]+(?:[/?#].*)?$/i;
+// "site:medium.com/@bob" is a search operator, not a user called "site".
+const SITE_OPERATOR = /(^|[\s"(-])site:[a-z\d-]+(?:\.[a-z\d-]+)+(?=[\s/]|$)/gi;
+// The patterns are quadratic (measured in node: 2.6 s for 100,000 characters, up to
+// 19 ms for 2,048), so longer text with an @ is taken for a sign-in unread.
+const SIGN_IN_MAX_LENGTH = 2048;
+const EMAIL = /^[^\s@:/]+@[^\s@:/]+\.[^\s@:/]+$/;
+const EMAIL_AND_PASSWORD = /(?:^|[\s/])[^\s@:/]+@[^\s@:;,|/]+(?:\s*:\s*|[;,|])[^\s/]/;
+// The whole text: "bob@example.com / secret", "bob@example.com -> secret".
+const EMAIL_SIGN_PASSWORD = /^[^\s@:/]+@[^\s@:;,|/=]+(?:\s*[:;,|/=]\s*|\s+[^\w\s]{1,2}\s+)\S+$/;
+const NAMED_PASSWORD = /(?:^|[\s&?;,])(?:pass|password|passwd|passphrase|pwd|pw|pin)\s*[:=]\s*\S/i;
+const NAMED_USER = /^(?:user|username|login)\s*[:=]\s*\S+$/i;
+const NAME_AND_VALUE = /^["(-]*([^\s:]+):(\S+)$/;
+// The whole text: "bob: secret", "bob : secret". Not "error: foo" or "16 : 9".
+const NAME_SPACE_VALUE = /^["(-]*([^\s:"(-][^\s:]*)(?:\s+:\s*|:\s+)([^\s:]\S*)$/;
+// "10:30am", "16:9", "119:105", "1:1000"
+const NUMBER_PAIR = /^\d{1,3}:\d[^\s@]*$/;
+const VERSION = /^\d+(?:\.\d+)+$/;
+const NOT_USER_NAMES = new Set([
+  "after", "allinanchor", "allintext", "allintitle", "allinurl", "arxiv", "before", "cache", "contains",
+  "define", "doi", "error", "ext", "author", "feed", "filetype", "from", "inanchor", "intext", "intitle",
+  "inurl", "ip", "is", "isbn", "label", "lang", "language", "link", "loc", "location", "map", "movie",
+  "related", "repo", "site", "source", "stocks", "subject", "title", "url", "weather",
+]);
+
+function isNameAndPassword(word) {
+  const [, name, value] = NAME_AND_VALUE.exec(word) ?? [];
+  return Boolean(name) && !NUMBER_PAIR.test(word) && !VERSION.test(value) &&
+    !/^:\w/.test(value) && // std::vector
+    !(name.length === 1 && value.startsWith("\\")) && // C:\Windows
+    !NOT_USER_NAMES.has(name.toLowerCase()) && !NON_WEB_SCHEMES.has(name.toLowerCase());
+}
+
+// NFKC turns the full-width "：" and "＠" into the plain ones.
+function plainSigns(text) {
+  return String(text ?? "").normalize("NFKC").replace(/%40/g, "@").replace(/%3a/gi, ":").trim();
+}
+
+function isNameSpacePassword(text) {
+  const plain = plainSigns(text);
+  const [, name, value] = (plain.length <= SIGN_IN_MAX_LENGTH && NAME_SPACE_VALUE.exec(plain)) || [];
+  return Boolean(name) && !/^https?:\/\//i.test(value) && !NUMBER_PAIR.test(`${name}:${value}`) &&
+    !NOT_USER_NAMES.has(name.toLowerCase()) && !NON_WEB_SCHEMES.has(name.toLowerCase());
+}
+
+export function looksLikeSignIn(text) {
+  return isNameSpacePassword(text) || holdsSignIn(text);
+}
+
+// All but the "bob: secret" shape, which is a sign-in only as the whole text:
+// "Star Wars: Andor" ends in it too.
+function holdsSignIn(text) {
+  let value = plainSigns(text);
+  if (value.length > SIGN_IN_MAX_LENGTH) {
+    return value.includes("@") || NAMED_PASSWORD.test(value);
+  }
+  value = value.replace(SITE_OPERATOR, "$1").trim();
+  if (
+    NAMED_PASSWORD.test(value) || NAMED_USER.test(value) || EMAIL_AND_PASSWORD.test(value) ||
+    EMAIL_SIGN_PASSWORD.test(value) ||
+    SIGN_IN_ANYWHERE.test(value) || (value.includes("@") && SIGN_IN_WITH_SPACES.test(value))
+  ) {
+    return true;
+  }
+  // In short text a single name:value is enough. A scheme in front of a word
+  // changes nothing, and a URL without a colon or an @ is not counted.
+  const words = [];
+  for (const word of value.split(/\s+/)) {
+    const bare = word.replace(/^[a-z][a-z\d+.-]*:[\\/]+/i, "");
+    if (bare === word || /[:@]/.test(bare)) {
+      words.push(bare);
+    }
+  }
+  if (words.length > 2) {
+    return false;
+  }
+  return words.some(isNameAndPassword) || (words.length === 2 &&
+    (EMAIL.test(words[0]) || (words[0].endsWith(":") && words[1].includes("@")) || /^:[^\s:]{3}/.test(words[1])));
+}
+
+// Optional scheme, sign-in, host, port and the rest, as typed. No spaces up to the
+// end of the port; the host only has characters of a name.
+const TYPED_ADDRESS =
+  /^(?:(https?:[\\/]*)|\/\/)?(?:([^\s/?#\\]*)@)?(?!https?:)(\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}\p{So}_-]+(?:\.[\p{L}\p{M}\p{N}\p{So}_-]+)*\.?)(:\d{0,5})?(?=[\\/?#]|$)(.*)$/iu;
+// "ss@mail.example" in a path: the end of a password that held a slash.
+const HOST_AFTER_AT = /[^/]@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?=[:/?#]|$)/i;
+
+// Hosts that no user name is mistaken for: localhost, *.localhost, IP addresses.
+const LOCAL_OR_IP = /^(?:(?:.+\.)?localhost\.?|\d{1,3}(?:\.\d{1,3}){3}|\[.*\])$/i;
+
+// What the finder does with text that matches no panel or tab: open a URL,
+// search, or neither. Only what has the shape of an address opens, because even
+// a wrong host name sends what was typed to a DNS server. Text that starts with
+// "something@host" never opens, with or without a scheme: the host may be the end
+// of a password ("user:p@ss.word"). An @ after a slash is part of a path, so
+// "first.last/secret@mail.example" opens. "user:12345", "first.last:12345" and
+// "mail.example:8443" have the same shape, so a name with a port needs http:// in
+// front. Still opened: "http://user:12345" and a lone word.
+export function finderTarget(text) {
+  const typed = String(text ?? "").trim();
+  const refuseSignIn = { action: "refuse-sign-in" };
+  if (NUMBER_PAIR.test(typed) && !looksLikeSignIn(typed)) {
+    return { action: "search" };
+  }
+  // "CORP\bob:secret", with or without a scheme or a host. Not "C:\Windows".
+  const domain = /^(?:https?:[\\/]*|\/\/)?[^\\/?#:]*\\/i.exec(typed)?.[0];
+  if (domain && /[:@]/.test(typed.slice(domain.length))) {
+    return refuseSignIn;
+  }
+  // "mail.example/login bob:secret". In a pasted query only with an @, because
+  // "https://…/?q=is:open is:issue" is a query; "https://…/?next=/ bob:secret" opens.
+  const space = typed.search(/\s/);
+  const afterSpace = space > 0 ? typed.slice(space) : "";
+  if ((afterSpace.includes("@") || !/^https?:[^\s?]*\?/i.test(typed)) && holdsSignIn(afterSpace)) {
+    return refuseSignIn;
+  }
+  // "mail.example bob: secret", but not "Star Wars: Andor" or "https://…/wiki/Foo Talk: Main".
+  const [, urlScheme, , urlHost, , urlRest] = TYPED_ADDRESS.exec(space > 0 ? typed.slice(0, space) : "") ?? [];
+  if (urlHost && !(urlScheme && urlRest.length > 1) && (urlScheme || urlRest || /\../.test(urlHost) || LOCAL_OR_IP.test(urlHost)) &&
+    isNameSpacePassword(afterSpace)) {
+    return refuseSignIn;
+  }
+  const url = normalizeWebPanelUrl(typed);
+  const [, scheme, signIn, host, port, rest] = TYPED_ADDRESS.exec(typed) ?? [];
+  if (!url || !host || !/[\p{L}\p{N}[]/u.test(host)) {
+    const isUserAtHost = TYPED_ADDRESS.exec(plainSigns(typed))?.[2] !== undefined;
+    return isUserAtHost || looksLikeSignIn(typed) ? refuseSignIn : { action: "search" };
+  }
+  if (signIn !== undefined) {
+    return refuseSignIn;
+  }
+  const isLocalOrIp = LOCAL_OR_IP.test(host);
+  const hasDot = host.includes(".");
+  if (port && HOST_AFTER_AT.test(rest) && !(scheme && (hasDot || isLocalOrIp))) {
+    return refuseSignIn;
+  }
+  if (!scheme && !isLocalOrIp && (port || (!hasDot && /[:@]/.test(rest)))) {
+    if (/^\d+$/.test(host) || /[^/]@/.test(rest)) {
+      return refuseSignIn;
+    }
+    return { action: "refuse-address", hint: `${port === ":443" ? "https" : "http"}://${typed.replace(/^\/\//, "")}` };
+  }
+  return { action: "open", url };
+}
+
 export function sameOrigin(a, b) {
   try {
     return new URL(a).origin === new URL(b).origin;
   } catch {
     return false;
+  }
+}
+
+// Whether this window must keep the locations it remembers out of prefs (what
+// the user saves on purpose still goes there). PrivateBrowsingUtils is a
+// global of browser.xhtml (browser.js and utilityOverlay.js define it; read in
+// Firefox 162). If it is missing or throws the answer is yes: not remembering a
+// location is the harmless mistake.
+export function isPrivateWindow(chromeWindow) {
+  try {
+    const utils = chromeWindow.PrivateBrowsingUtils;
+    return utils.isWindowPrivate(chromeWindow) !== false || utils.permanentPrivateBrowsing === true;
+  } catch {
+    return true;
   }
 }
 
@@ -345,6 +558,16 @@ export class WebPanelsStore {
   // written to prefs; a name that must survive a restart is the user's Name.
   #sessionTitles = new Map();
 
+  // A private window's remembered locations, for the life of the window; null
+  // in a normal window, which keeps them in prefs.
+  #privateUrls = null;
+
+  constructor({ privateWindow = true } = {}) {
+    if (privateWindow) {
+      this.#privateUrls = {};
+    }
+  }
+
   get enabled() {
     return Services.prefs.getBoolPref(PREFS.enabled, true);
   }
@@ -407,7 +630,13 @@ export class WebPanelsStore {
   // pref from `items`: items is user configuration (order, titles, home urls),
   // and folding volatile navigation state into it would rewrite the whole rail
   // on every page change.
+  //
+  // The only two places that touch that pref, so a private window neither reads
+  // nor writes it, whatever calls them.
   get lastUrls() {
+    if (this.#privateUrls) {
+      return this.#privateUrls;
+    }
     try {
       const parsed = JSON.parse(readStringPref(PREFS.lastUrls, "{}"));
       return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
@@ -417,6 +646,10 @@ export class WebPanelsStore {
   }
 
   set lastUrls(value) {
+    if (this.#privateUrls) {
+      this.#privateUrls = value ?? {};
+      return;
+    }
     setStringPref(PREFS.lastUrls, JSON.stringify(value ?? {}));
   }
 
@@ -450,8 +683,10 @@ export class WebPanelsStore {
     this.lastUrls = next;
   }
 
-  // Run at startup. Drops what older versions could leave behind: entries for
-  // panels that no longer exist or now point at another site, and userinfo.
+  // Run at startup and when the panel list changes to a non-empty one. Drops entries for panels
+  // that no longer exist or now point at another site (left by older versions,
+  // or by a private window's edit or delete, which does not touch this pref),
+  // and userinfo.
   scrubUrls(items) {
     const homes = new Map(items.filter(item => item.type === PANEL_TYPE).map(item => [item.id, item.url]));
     const stored = this.lastUrls;
